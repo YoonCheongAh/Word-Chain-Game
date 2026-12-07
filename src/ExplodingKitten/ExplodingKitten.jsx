@@ -571,53 +571,81 @@ function RoomScreen({ roomData, roomId, myRole, onStart, onBack }) {
 }
 
 /* ─── BOMB EXPLOSION EFFECT ─────────────────────────────────────────── */
-const BombExplosionEffect = memo(function BombExplosionEffect({ onDone }) {
+// 2 nhịp: (1) ngòi nổ — màn tối, lá bom phóng to & run, tiếng xèo; (2) BOOM — âm
+// thanh nổ, rung điện thoại, rung cả bàn. Trước đây nổ không có tiếng.
+const BOMB_FUSE_MS = 480;
+const BombExplosionEffect = memo(function BombExplosionEffect({ onDone, onBoom, victimName, survived }) {
+  const [stage, setStage] = useState('fuse');
+  const cbRef = useRef({ onDone, onBoom });
+  useEffect(() => { cbRef.current = { onDone, onBoom }; });
   useEffect(() => {
-    const t = setTimeout(onDone, 2800);
-    return () => clearTimeout(t);
-  }, [onDone]);
+    SoundManager.play('fuse');
+    const t1 = setTimeout(() => {
+      setStage('boom');
+      SoundManager.play('explode');
+      navigator.vibrate?.([120, 40, 220]);
+      cbRef.current.onBoom?.();
+    }, BOMB_FUSE_MS);
+    const t2 = setTimeout(() => cbRef.current.onDone?.(), BOMB_FUSE_MS + 2800);
+    return () => { clearTimeout(t1); clearTimeout(t2); };
+  }, []);
 
-  return (
-    <div className="ek-bomb-overlay" aria-hidden="true">
-      <div className="ek-bomb-flash" />
-      <div className="ek-bomb-ring ek-bomb-ring-1" />
-      <div className="ek-bomb-ring ek-bomb-ring-2" />
-      <div className="ek-bomb-ring ek-bomb-ring-3" />
-      {BOMB_PARTICLES.map((_, i) => {
-        const angle = (i / BOMB_PARTICLES.length) * 360;
-        const dist = 100 + (i % 5) * 40;
-        const size = 8 + (i % 4) * 6;
-        return (
-          <div
-            key={i}
-            className="ek-bomb-particle"
-            style={{
-              '--angle': `${angle}deg`,
-              '--dist': `${dist}px`,
-              '--size': `${size}px`,
-              '--delay': `${0.05 + (i % 6) * 0.04}s`,
-            }}
-          />
-        );
-      })}
-      <div className="ek-bomb-card-slam">
-        <div className="ek-bomb-card-inner">
-          <img src="/Resources/exploding kitten/bomb_1.webp" alt="Exploding Kitten" onError={e => { e.target.style.display = 'none'; }} />
-          <div className="ek-bomb-emoji">💥</div>
+  if (stage === 'fuse') {
+    return (
+      <div className="ek-bomb-overlay-fuse" aria-hidden="true">
+        <div className="ek-fuse-caption">{victimName === 'YOU' ? 'Uh oh…' : `${victimName}…`}</div>
+        <div className="ek-fuse-zoom">
+          <div className="ek-fuse-card">
+            <img src="/Resources/exploding kitten/bomb_1.webp" alt="" onError={e => { e.target.style.display = 'none'; }} />
+          </div>
         </div>
       </div>
-      <div className="ek-bomb-text">
-        <span className="ek-bomb-text-main">BOOM!</span>
-        <span className="ek-bomb-text-sub">EXPLODING KITTEN!</span>
+    );
+  }
+  return (
+      <div className="ek-bomb-overlay" aria-hidden="true">
+        <div className="ek-bomb-flash" />
+        <div className="ek-bomb-ring ek-bomb-ring-1" />
+        <div className="ek-bomb-ring ek-bomb-ring-2" />
+        <div className="ek-bomb-ring ek-bomb-ring-3" />
+        {BOMB_PARTICLES.map((_, i) => {
+          const angle = (i / BOMB_PARTICLES.length) * 360;
+          const dist = 100 + (i % 5) * 40;
+          const size = 8 + (i % 4) * 6;
+          return (
+            <div
+              key={i}
+              className="ek-bomb-particle"
+              style={{
+                '--angle': `${angle}deg`,
+                '--dist': `${dist}px`,
+                '--size': `${size}px`,
+                '--delay': `${0.05 + (i % 6) * 0.04}s`,
+              }}
+            />
+          );
+        })}
+        <div className="ek-bomb-card-slam">
+          <div className="ek-bomb-card-inner">
+            <img src="/Resources/exploding kitten/bomb_1.webp" alt="Exploding Kitten" onError={e => { e.target.style.display = 'none'; }} />
+            <div className="ek-bomb-emoji">💥</div>
+          </div>
+        </div>
+        <div className="ek-bomb-text">
+          <span className="ek-bomb-text-main">BOOM!</span>
+          <span className="ek-bomb-text-sub">
+            {survived ? `${victimName} drew an Exploding Kitten!` : `${victimName} EXPLODED!`}
+          </span>
+          {survived && <span className="ek-bomb-text-hint">Defuse…?</span>}
+        </div>
+        {BOMB_EMBERS.map((_, i) => (
+          <div
+            key={`ember-${i}`}
+            className="ek-bomb-ember"
+            style={{ '--ex': `${10 + i * 6}%`, '--delay': `${i * 0.08}s`, '--size': `${3 + (i % 3) * 3}px` }}
+          />
+        ))}
       </div>
-      {BOMB_EMBERS.map((_, i) => (
-        <div
-          key={`ember-${i}`}
-          className="ek-bomb-ember"
-          style={{ '--ex': `${10 + i * 6}%`, '--delay': `${i * 0.08}s`, '--size': `${3 + (i % 3) * 3}px` }}
-        />
-      ))}
-    </div>
   );
 });
 
@@ -690,6 +718,10 @@ function GameBoardScreen({
 }) {
   const gameOver = game?.winner;
   const drawPile = game?.drawPile || [];
+  // Độ nguy hiểm của chồng bài (bom còn lại / số lá) → chỉ đổi màu toả sáng, không hiện số
+  const bombsLeft = drawPile.filter(c => !c?.faceUp && (c?.type === CARD_TYPES.EXPLODING_KITTEN || c?.type === CARD_TYPES.IMPLODING_KITTEN)).length;
+  const risk = drawPile.length ? bombsLeft / drawPile.length : 0;
+  const riskLevel = risk >= 0.25 ? 'high' : risk >= 0.12 ? 'mid' : 'low';
   const discardPile = game?.discardPile || [];
   const topDiscard = discardPile[discardPile.length - 1];
   const log = game?.log || [];
@@ -698,6 +730,22 @@ function GameBoardScreen({
 
   const drawPileRef = useRef(null);
   const handFanRef = useRef(null);
+
+  /* ── Rung bàn chơi (chỉ rung phần bàn, không rung overlay) ── */
+  const [shake, setShake] = useState(null);
+  const shakeTimerRef = useRef(null);
+  const triggerShake = useCallback((kind) => {
+    clearTimeout(shakeTimerRef.current);
+    setShake(null);
+    requestAnimationFrame(() => setShake(kind));
+    shakeTimerRef.current = setTimeout(() => setShake(null), kind === 'big' ? 700 : 350);
+  }, []);
+  useEffect(() => () => clearTimeout(shakeTimerRef.current), []);
+  const handleBoom = useCallback(() => triggerShake('big'), [triggerShake]);
+  const handleStampImpact = useCallback(() => triggerShake('small'), [triggerShake]);
+
+  const [bombVictim, setBombVictim] = useState(null);
+  const [nopeStamp, setNopeStamp] = useState(null);
 
   const [newCardIds, setNewCardIds] = useState(new Set());
   const prevHandIdsRef = useRef(new Set());
@@ -838,6 +886,8 @@ function GameBoardScreen({
       return wasAlive && p?.alive === false;
     });
     if (phaseChangedToDefuse || anyJustDied) {
+      const died = Object.entries(players).find(([role, p]) => prevAlivesRef.current[role] !== false && p?.alive === false)?.[0];
+      setBombVictim({ role: phaseChangedToDefuse ? (pending?.by || game?.turn) : died, survived: phaseChangedToDefuse });
       setBombFxFinished(false);
       setShowBombFx(true);
       setBombDone(false);
@@ -847,7 +897,7 @@ function GameBoardScreen({
     prevAlivesRef.current = Object.fromEntries(
       Object.entries(players).map(([r, p]) => [r, p?.alive])
     );
-  }, [phase, players]);
+  }, [phase, players, pending?.by, game?.turn]);
 
   useEffect(() => {
     if (!gameOver) return;
@@ -861,13 +911,6 @@ function GameBoardScreen({
   const [cardFx, setCardFx] = useState(null);
   const lastFxIdRef = useRef(null);
   const fxTimerRef = useRef(null);
-  const [showNopedFx, setShowNopedFx] = useState(false);
-  const prevNopedRef = useRef(false);
-  useEffect(() => {
-    const isNoped = nopeWindow?.isCurrentlyNoped === true;
-    if (isNoped && !prevNopedRef.current) setShowNopedFx(true);
-    prevNopedRef.current = isNoped;
-  }, [nopeWindow?.isCurrentlyNoped]);
 
   const [drawFly, setDrawFly] = useState({ active: false, x: 0, y: 0, dx: 0, dy: 0, phase: null, pileW: 116, pileH: 162, cardW: 208, cardH: 293 });
   const drawFlyBusyRef = useRef(false);
@@ -1040,6 +1083,14 @@ function GameBoardScreen({
       return;
     }
 
+    // Nope → con dấu đập xuống; đếm số Nope liên tiếp trên đỉnh chồng bỏ (Nope chồng Nope)
+    if (topDiscard.type === CARD_TYPES.NOPE) {
+      let n = 0;
+      for (let i = discardPile.length - 1; i >= 0 && discardPile[i]?.type === CARD_TYPES.NOPE; i--) n++;
+      setNopeStamp({ key: topDiscard.id, count: Math.max(1, n) });
+      return;
+    }
+
     const isCat = CAT_CARD_TYPES.has(topDiscard.type);
     const noPlayFx = new Set([
       CARD_TYPES.EXPLODING_KITTEN,
@@ -1148,7 +1199,7 @@ function GameBoardScreen({
           💀 You exploded — Spectating the match · {aliveCount} players remaining
         </div>
       )}
-      <div className="ek-game-layout">
+      <div className={`ek-game-layout${shake ? ` ek-shake-${shake}` : ''}`}>
 
         {/* ── Opponent ring ── */}
         <div className="ek-opponents-ring">
@@ -1179,7 +1230,7 @@ function GameBoardScreen({
                   return (
                     <div
                       ref={drawPileRef}
-                      className={`ek-pile-card ek-pile-draw ${myTurn && phase === 'play' ? 'ek-pile-clickable' : ''} ${drawFly.active ? 'ek-pile-drawing' : ''} ${isFaceUp ? 'ek-pile-faceup' : ''}`}
+                      className={`ek-pile-card ek-pile-draw ek-risk-${riskLevel} ${myTurn && phase === 'play' ? 'ek-pile-clickable' : ''} ${drawFly.active ? 'ek-pile-drawing' : ''} ${isFaceUp ? 'ek-pile-faceup' : ''}`}
                       onClick={myTurn && phase === 'play' ? handleDrawClick : undefined}
                     >
                       {isFaceUp ? (
@@ -1403,7 +1454,9 @@ function GameBoardScreen({
         }} />
       )}
       {catomicFx && <CatomicBombEffect key={catomicFx.key} onDone={() => setCatomicFx(null)} />}
-      {showNopedFx && <NopedFlashEffect onDone={() => setShowNopedFx(false)} />}
+      {nopeStamp && (
+        <NopeStampEffect key={nopeStamp.key} count={nopeStamp.count} onImpact={handleStampImpact} onDone={() => setNopeStamp(null)} />
+      )}
       {showSeeFutureFx && <SeeFutureFx onDone={() => setShowSeeFutureFx(false)} />}
       {showAlterFutureFx && <AlterFutureFx onDone={() => setShowAlterFutureFx(false)} />}
       {showImplodeFx && (
@@ -1412,7 +1465,14 @@ function GameBoardScreen({
           cardImage={pending?.bomb?.image || '/Resources/exploding kitten/Imploding-Kitten.webp'}
         />
       )}
-      {showBombFx && <BombExplosionEffect onDone={handleBombDone} />}
+      {showBombFx && (
+        <BombExplosionEffect
+          onDone={handleBombDone}
+          onBoom={handleBoom}
+          victimName={bombVictim?.role === myRole ? 'YOU' : (players[bombVictim?.role]?.name || 'Someone')}
+          survived={!!bombVictim?.survived}
+        />
+      )}
     </div>
   );
 }
@@ -1521,15 +1581,37 @@ const CardPlayEffect = memo(function CardPlayEffect({ type }) {
   );
 });
 
-/* ─── NOPE PLAY EFFECT ────────────────��──────────────────────────────── */
-const NopedFlashEffect = memo(function NopedFlashEffect({ onDone }) {
+/* ─── NOPE STAMP ─────────────────────────────────────────────────────── */
+// Con dấu NOPE đập xuống giữa bàn; Nope chồng Nope → các dấu chồng lên nhau + "x2"
+const NopeStampEffect = memo(function NopeStampEffect({ count, onImpact, onDone }) {
+  const cbRef = useRef({ onImpact, onDone });
+  useEffect(() => { cbRef.current = { onImpact, onDone }; });
   useEffect(() => {
-    const t = setTimeout(onDone, 700);
-    return () => clearTimeout(t);
-  }, [onDone]);
+    const t1 = setTimeout(() => {
+      SoundManager.play('stamp');
+      navigator.vibrate?.(40);
+      cbRef.current.onImpact?.();
+    }, 190);
+    const t2 = setTimeout(() => cbRef.current.onDone?.(), 1150);
+    return () => { clearTimeout(t1); clearTimeout(t2); };
+  }, []);
+  const restored = count % 2 === 0;
+  const shown = Math.min(count, 4);
   return (
-    <div className="ek-noped-flash" aria-hidden="true">
-      <span className="ek-noped-flash-text">🚫 NOPED!</span>
+    <div className={`ek-stamp-layer${restored ? ' ek-stamp-restored' : ''}`} aria-hidden="true">
+      {Array.from({ length: shown }).map((_, i) => {
+        const last = i === shown - 1;
+        return (
+          <div
+            key={i}
+            className={`ek-stamp${last ? ' ek-stamp-last' : ''}`}
+            style={{ '--i': shown - 1 - i, '--rot': `${i % 2 ? 9 : -12}deg` }}
+          >
+            {last && restored ? 'UN-NOPE!' : 'NOPE!'}
+          </div>
+        );
+      })}
+      {count > 1 && <div className="ek-stamp-count">x{count}{restored ? ' · ACTION RESTORED' : ' · ACTION CANCELED'}</div>}
     </div>
   );
 });
@@ -1904,6 +1986,11 @@ const OpponentSlot = memo(function OpponentSlot({ player, role, position, isActi
       </div>
       {hand.some(c => c.marked) && <div className="ek-opp-marked-badge">🔖</div>}
       {isActive && <div className="ek-opp-pulse" />}
+      {isDead && (
+        <svg className="ek-opp-crack" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+          <path d="M52 0 L46 22 L57 35 L43 53 L59 71 L48 100 M46 22 L28 31 M57 35 L76 41 M43 53 L22 62 M59 71 L80 80" />
+        </svg>
+      )}
       {isDead && <div className="ek-opp-dead-mark">💥</div>}
     </div>
   );
@@ -3133,6 +3220,92 @@ function getStyles() {
       letter-spacing: 4px; color: var(--ek-purple); text-shadow: 0 0 10px var(--ek-purple);
     }
 
+
+    /* ══════════ GAME FEEL: rung bàn · độ nguy hiểm chồng bài ══════════ */
+    .ek-shake-big { animation: ekShakeBig .6s cubic-bezier(.36,.07,.19,.97); }
+    .ek-shake-small { animation: ekShakeSmall .3s ease; }
+    @keyframes ekShakeBig {
+      0%,100% { transform: translate(0,0); }
+      10% { transform: translate(-11px, 7px) rotate(-.6deg); }
+      20% { transform: translate(13px, -8px) rotate(.6deg); }
+      30% { transform: translate(-12px, -4px) rotate(-.3deg); }
+      42% { transform: translate(9px, 8px); }
+      56% { transform: translate(-6px, -3px); }
+      70% { transform: translate(4px, 3px); }
+      85% { transform: translate(-2px, -1px); }
+    }
+    @keyframes ekShakeSmall { 0%,100% { transform: translate(0,0); } 25% { transform: translate(-5px, 3px); } 50% { transform: translate(4px, -3px); } 75% { transform: translate(-2px, 1px); } }
+
+    .ek-pile-draw { --risk-color: #3dd68c; }
+    .ek-pile-draw.ek-risk-mid { --risk-color: #ff9020; box-shadow: 0 0 18px rgba(255,144,32,0.35); }
+    .ek-pile-draw.ek-risk-high { --risk-color: #ff3b3b; }
+    .ek-pile-draw.ek-risk-high:not(.ek-pile-drawing) { animation: pileDanger 1.6s ease-in-out infinite; }
+    @keyframes pileDanger { 0%,100% { box-shadow: 0 0 14px rgba(255,48,48,0.35); } 50% { box-shadow: 0 0 34px rgba(255,48,48,0.75); } }
+    /* ── Nổ bom: nhịp 1 — ngòi nổ ── */
+    .ek-bomb-overlay-fuse {
+      position: fixed; inset: 0; z-index: 300; pointer-events: none;
+      display: flex; align-items: center; justify-content: center;
+      background: radial-gradient(ellipse at center, rgba(40,0,0,0.35) 0%, rgba(0,0,0,0.88) 70%);
+      animation: fuseDim .25s ease forwards;
+    }
+    @keyframes fuseDim { from { opacity: 0; } to { opacity: 1; } }
+    .ek-fuse-zoom { animation: fuseZoom .48s cubic-bezier(.2,.8,.3,1) forwards; }
+    @keyframes fuseZoom { from { transform: scale(.35); opacity: 0; } to { transform: scale(1.18); opacity: 1; } }
+    .ek-fuse-card {
+      width: 150px; height: 210px; border-radius: 14px; overflow: hidden;
+      border: 3px solid #ff4400; box-shadow: 0 0 50px rgba(255,68,0,0.75), 0 0 0 2px #ff8800;
+      animation: fuseJitter .06s linear infinite;
+    }
+    .ek-fuse-card img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    @keyframes fuseJitter { 0% { transform: translate(0,0); } 33% { transform: translate(-2px,1px) rotate(-.5deg); } 66% { transform: translate(2px,-1px) rotate(.5deg); } }
+    .ek-fuse-caption {
+      position: absolute; top: 16%; font-family: 'Bebas Neue', sans-serif;
+      font-size: clamp(24px, 6vw, 38px); letter-spacing: 4px; color: #ffb37a; text-shadow: 0 0 16px #ff4400;
+    }
+    .ek-bomb-text-hint {
+      margin-top: 6px; font-family: 'Bebas Neue', sans-serif; font-size: clamp(18px, 4.5vw, 26px);
+      letter-spacing: 4px; color: #9ff5cc; text-shadow: 0 0 12px #15c4a4;
+      animation: hintBlink .5s ease-in-out .9s infinite alternate; opacity: 0;
+    }
+    @keyframes hintBlink { from { opacity: .3; } to { opacity: 1; } }
+
+    /* ── Nope: con dấu ── */
+    .ek-stamp-layer { position: fixed; inset: 0; z-index: 260; pointer-events: none; display: flex; align-items: center; justify-content: center; background: rgba(60,0,0,0.18); animation: stampLayer 1.15s ease forwards; }
+    @keyframes stampLayer { 0% { opacity: 0; } 10%,80% { opacity: 1; } 100% { opacity: 0; } }
+    .ek-stamp {
+      position: absolute; font-family: 'Bebas Neue', sans-serif; font-size: clamp(64px, 16vw, 120px);
+      letter-spacing: 6px; line-height: 1.1; padding: 0 28px; border-radius: 18px;
+      color: #ff2d2d; border: 8px solid #ff2d2d; background: rgba(40,0,0,0.35);
+      text-shadow: 0 0 18px rgba(255,0,0,0.6); box-shadow: 0 0 30px rgba(255,0,0,0.35);
+      transform: translate(calc(var(--i) * 14px), calc(var(--i) * -12px)) rotate(var(--rot)); opacity: .45;
+    }
+    .ek-stamp-last { opacity: 1; animation: stampSlam .3s cubic-bezier(.2,.9,.3,1.25) both; }
+    @keyframes stampSlam {
+      0% { transform: rotate(var(--rot)) scale(3); opacity: 0; filter: blur(5px); }
+      62% { transform: rotate(var(--rot)) scale(.9); opacity: 1; filter: none; }
+      100% { transform: rotate(var(--rot)) scale(1); opacity: 1; }
+    }
+    .ek-stamp-restored .ek-stamp-last { color: #3dd68c; border-color: #3dd68c; background: rgba(0,40,20,0.35); text-shadow: 0 0 18px rgba(61,214,140,0.6); box-shadow: 0 0 30px rgba(61,214,140,0.35); }
+    .ek-stamp-count {
+      position: absolute; top: calc(50% + 86px); font-family: 'Bebas Neue', sans-serif; font-size: 24px; letter-spacing: 3px;
+      color: #fff; background: rgba(0,0,0,0.65); padding: 2px 16px; border-radius: 999px; animation: badgePop .3s .25s both;
+    }
+
+    /* ── Người chơi bị loại: rung, loé sáng, nứt ── */
+    .ek-opponent-dead { animation: oppDie .65s ease; }
+    @keyframes oppDie {
+      0% { opacity: 1; filter: none; transform: scale(1); }
+      25% { transform: scale(1.08) rotate(-2deg); filter: brightness(2.2) sepia(1) hue-rotate(-30deg); }
+      55% { transform: scale(.96) rotate(1.5deg); }
+      100% { opacity: .35; filter: grayscale(.8); transform: none; }
+    }
+    .ek-opp-crack {
+      position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none;
+      fill: none; stroke: #fff; stroke-width: 1.6; vector-effect: non-scaling-stroke; opacity: .85;
+      stroke-dasharray: 400; stroke-dashoffset: 400; animation: crackDraw .5s ease .15s forwards;
+    }
+    @keyframes crackDraw { to { stroke-dashoffset: 0; } }
+
     /* ── Reduced motion support ── */
     @media (prefers-reduced-motion: reduce) {
       .ek-spark, .ek-brand-icon, .ek-opp-pulse, .ek-my-turn-dot,
@@ -3147,7 +3320,11 @@ function getStyles() {
       .ek-seefuture-iris, .ek-seefuture-pupil, .ek-seefuture-ring,
       .ek-seefuture-shard, .ek-seefuture-text,
       .ek-alterfuture-overlay, .ek-alterfuture-flash, .ek-alterfuture-spiral,
-      .ek-alterfuture-fragment, .ek-alterfuture-text { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; }
+      .ek-alterfuture-fragment, .ek-alterfuture-text,
+      .ek-shake-big, .ek-shake-small, .ek-pile-draw,
+      .ek-bomb-overlay-fuse, .ek-fuse-zoom, .ek-fuse-card, .ek-bomb-text-hint,
+      .ek-stamp-layer, .ek-stamp, .ek-stamp-count,
+      .ek-opponent-dead, .ek-opp-crack { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; }
       .ek-hand-card, .ek-favor-card, .ek-steal-card,
       .ek-pile-card, .ek-target-btn { transition: none !important; }
     }

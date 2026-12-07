@@ -506,6 +506,51 @@ const sounds = {
   /**
    * myTurn — gentle ping to alert the current player
    */
+  /**
+   * fuse — tiếng ngòi nổ xèo xèo trước khi BOOM
+   */
+  fuse() {
+    const { ctx, master } = getCtx();
+    const now = ctx.currentTime;
+    const len = Math.floor(ctx.sampleRate * 0.5);
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (Math.random() < 0.08 ? 1 : 0.35);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const bp = makeFilter(ctx, 'bandpass', 4200, 0.8);
+    const g = makeGain(ctx, 0);
+    g.gain.setValueAtTime(0.05, now);
+    g.gain.linearRampToValueAtTime(0.32, now + 0.42);
+    g.gain.linearRampToValueAtTime(0.001, now + 0.5);
+    src.connect(bp); bp.connect(g); g.connect(master);
+    src.start(now); src.stop(now + 0.5);
+  },
+
+  /**
+   * stamp — con dấu đập "cộp" (Nope)
+   */
+  stamp() {
+    const { ctx, master } = getCtx();
+    const now = ctx.currentTime;
+    const o = makeOsc(ctx, 'sine', 150, now, now + 0.25);
+    o.frequency.exponentialRampToValueAtTime(45, now + 0.2);
+    const g = makeGain(ctx, 0);
+    g.gain.setValueAtTime(0.7, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+    o.connect(g); g.connect(master);
+    const len = Math.floor(ctx.sampleRate * 0.06);
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const lp = makeFilter(ctx, 'lowpass', 1200, 0.7);
+    const g2 = makeGain(ctx, 0.5);
+    src.connect(lp); lp.connect(g2); g2.connect(master);
+    src.start(now); src.stop(now + 0.06);
+  },
+
   myTurn() {
     const { ctx, master } = getCtx();
     const now = ctx.currentTime;
@@ -531,7 +576,7 @@ export const SoundManager = {
    *   'skip' | 'favor' | 'shuffle' | 'seeFuture' | 'steal'
    *   'win' | 'lose' | 'myTurn'
    */
-  play(name) {
+  play(name, ...args) {
     if (_muted) return;
     const fn = sounds[name];
     if (!fn) {
@@ -539,7 +584,7 @@ export const SoundManager = {
       return;
     }
     try {
-      fn();
+      fn(...args);
     } catch (e) {
       // Web Audio may throw if user hasn't interacted yet
       console.warn('[ExplodingCatSound] Audio play failed:', e.message);
