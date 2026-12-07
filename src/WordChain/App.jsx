@@ -1,9 +1,9 @@
 import { useState, useEffect, useRef } from "react";
 import { ref, onValue, update, onDisconnect } from "firebase/database";
-import { db } from "../firebase";
+import { db, serverNow } from "../firebase";
 import { createRoom, joinRoom, listenRoom, setPlayerOnline } from "../roomService";
 import { readInviteRoom, useRoomUrlSync, copyInviteLink } from "../router";
-import { startGame, submitWord, loseLife, isValidWord, timeoutTurn, requestRematch } from "./gameService";
+import { startGame, submitWord, rejectWord, checkWord, timeoutTurn, requestRematch, TURN_SECONDS } from "./gameService";
 import { useAuth } from "../auth/AuthContext";
 import UserAvatar from "../components/UserAvatar";
 
@@ -295,7 +295,9 @@ const STYLES = `
   }
 `;
 
-const TIMER_MAX = 15;
+const TIMER_MAX = TURN_SECONDS;
+/* Người đang tới lượt không xử lý hết giờ (rớt mạng / tab treo) → client khác làm thay sau ngần này */
+const TIMEOUT_BACKUP_MS = 3000;
 const PLAYER_COLORS = {
   player1: { dot: "dot-p1", chipClass: "chip-p1", activeClass: "p1-active" },
   player2: { dot: "dot-p2", chipClass: "chip-p2", activeClass: "p2-active" },
@@ -384,38 +386,38 @@ export default function App() {
     }
   }, [roomData?.status]);
 
-  /* ── Timer — reset mỗi khi turn hoặc timeoutCount đổi ── */
+  /* ── Timer: tính từ turnStartedAt theo giờ SERVER, nên mọi client thấy cùng
+   *    một đồng hồ (trước đây mỗi máy tự đếm từ 15 khi thấy đổi lượt). ── */
+  const turnKey = game?.turnStartedAt;
+  const isPlaying = screen === "game" && roomData?.status === "playing";
   useEffect(() => {
-    if (screen !== "game" || roomData?.status !== "playing") return;
+    if (!isPlaying || !turnKey) return;
     clearInterval(timerRef.current);
-    setTimeLeft(TIMER_MAX);
     setTimeoutMsg("");
     handlingTimeoutRef.current = false;
-
-    timerRef.current = setInterval(() => {
-      setTimeLeft(prev => {
-        if (prev <= 1) {
-          clearInterval(timerRef.current);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-
+    const tick = () => {
+      const left = Math.max(0, Math.ceil(TIMER_MAX - (serverNow() - turnKey) / 1000));
+      setTimeLeft(Math.min(TIMER_MAX, left));
+      if (left <= 0) clearInterval(timerRef.current);
+    };
+    tick();
+    timerRef.current = setInterval(tick, 250);
     return () => clearInterval(timerRef.current);
-  }, [game?.turn, game?.timeoutCount, screen, roomData?.status]);
+  }, [turnKey, isPlaying]);
 
-  /* ── Xử lý hết giờ ── */
+  /* ── Xử lý hết giờ: người đang tới lượt xử lý ngay, người khác dự phòng.
+   *    Thử lại định kỳ cho tới khi lượt đổi (lỗi mạng / bị từ chối vì lệch giờ);
+   *    transaction + turnKey đảm bảo chỉ trừ máu MỘT lần dù gọi nhiều lần. ── */
   useEffect(() => {
-    if (timeLeft !== 0 || screen !== "game" || roomData?.status !== "playing") return;
-    if (handlingTimeoutRef.current) return;
-    handlingTimeoutRef.current = true;
-
-    if (myTurn) {
-      setTimeoutMsg("⏰ Hết giờ! -1 ❤️ Đổi chữ mới...");
-      timeoutTurn(roomId, myRole);
-    }
-  }, [timeLeft]);
+    if (timeLeft !== 0 || !isPlaying || !game?.turn || !turnKey) return;
+    const role = game.turn;
+    const key = turnKey;
+    if (myTurn) setTimeoutMsg("⏰ Hết giờ! -1 ❤️ Đổi chữ mới...");
+    const fire = () => timeoutTurn(roomId, role, key);
+    const first = setTimeout(fire, myTurn ? 0 : TIMEOUT_BACKUP_MS);
+    const retry = setInterval(fire, 4000);
+    return () => { clearTimeout(first); clearInterval(retry); };
+  }, [timeLeft, isPlaying, turnKey]);
 
   /* ── Focus input khi đến lượt ── */
   useEffect(() => {
@@ -451,7 +453,7 @@ export default function App() {
     if (!inputRoomId.trim()) return setError("Nhập mã phòng!");
     setError("");
     try {
-      const slot = await joinRoom(inputRoomId.toUpperCase(), fieldName.trim(), { avatar });
+      const slot = await joinRoom(inputRoomId.toUpperCase(), fieldName.trim(), { avatar, maxPlayers: 4 });
       setRoomId(inputRoomId.toUpperCase());
       setMyRole(slot);
       setScreen("room");
@@ -469,7 +471,12 @@ export default function App() {
     const word = wordInput.trim().toLowerCase();
     if (!word || checking || !myTurn) return;
     setError("");
+    const key = turnKey; // từ chỉ hợp lệ cho đúng lượt này
 
+    if (!/^[a-z]+$/.test(word)) {
+      setError("Chỉ dùng chữ cái a–z, không dấu cách!");
+      return;
+    }
     if (word[0] !== game.currentLetter) {
       setError(`Từ phải bắt đầu bằng "${nextLetter}"!`);
       inputRef.current?.classList.add("error");
@@ -482,21 +489,27 @@ export default function App() {
     }
 
     setChecking(true);
-    const valid = await isValidWord(word);
-    setChecking(false);
+    const result = await checkWord(word);
 
-    if (!valid) {
+    if (result === "error") {
+      // Lỗi mạng / API → không phạt, cho thử lại
+      setChecking(false);
+      setError("Không kiểm tra được từ (mạng chậm?) — thử lại!");
+      return;
+    }
+    setWordInput(""); // xoá trước khi bật lại ô nhập → Enter lần nữa không bị phạt 2 lần
+    if (result === "invalid") {
+      setChecking(false);
       setError(`"${word}" không hợp lệ!`);
       inputRef.current?.classList.add("error");
       setTimeout(() => inputRef.current?.classList.remove("error"), 400);
-      await loseLife(roomId, myRole);
-      setWordInput("");
+      await rejectWord(roomId, myRole, key);
       return;
     }
 
-    clearInterval(timerRef.current);
-    await submitWord(roomId, word, myRole);
-    setWordInput("");
+    const ok = await submitWord(roomId, myRole, word, key);
+    setChecking(false);
+    if (!ok) setError("Chậm mất rồi — lượt đã hết giờ!");
   }
 
   async function handleRematch() {
@@ -536,7 +549,8 @@ export default function App() {
   }
 
   function chipClassForIndex(i) {
-    const role = activePlayers[i % activePlayers.length];
+    // màu theo người đã nói từ đó (trước đây chia theo index → sai sau khi có người bị loại / hết giờ)
+    const role = game?.chainBy?.[i];
     return PLAYER_COLORS[role]?.chipClass ?? "chip-p1";
   }
 
@@ -640,7 +654,7 @@ export default function App() {
     const isWinner = game?.winner === myRole;
     const myRematch = players?.[myRole]?.rematch;
     const rematchCount = Object.values(players || {}).filter(p => p.rematch).length;
-    const totalCount = Object.keys(players || {}).length;
+    const totalCount = Object.values(players || {}).filter(p => p?.online !== false).length;
     const confColors = ["#1D9E75", "#378ADD", "#DD7537", "#A037DD", "#EF9F27"];
 
     return (
@@ -659,7 +673,7 @@ export default function App() {
           <div className="gameover-emoji">{isWinner ? "🏆" : "💀"}</div>
           <div className={`gameover-title${isWinner ? "" : " lose"}`}>{isWinner ? "Bạn thắng!" : "Thua rồi!"}</div>
           <div className="gameover-sub">
-            {winner?.name} chiến thắng · {game?.chain?.length ?? 0} từ
+            {winner ? `${winner.name} chiến thắng` : "Không ai sống sót"} · {game?.chain?.length ?? 0} từ
           </div>
           <button className="btn btn-primary" onClick={handleRematch}
             disabled={!!myRematch} style={{ marginBottom: 8 }}>
@@ -680,7 +694,7 @@ export default function App() {
 
   /* ── GAME ── */
   const timerPct = (timeLeft / TIMER_MAX) * 100;
-  const timerColor = timeLeft > 15 ? "#1D9E75" : timeLeft > 8 ? "#EF9F27" : "#e05c5c";
+  const timerColor = timeLeft > 10 ? "#1D9E75" : timeLeft > 5 ? "#EF9F27" : "#e05c5c";
 
   return (
     <div className="app">

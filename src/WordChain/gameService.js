@@ -1,12 +1,27 @@
-import { db } from "../firebase";
-import { ref, set, update, get } from "firebase/database";
+import { serverNow } from "../firebase";
+import { roomTx, onlineSlots } from "../roomService";
 
-export async function isValidWord(word) {
+export const TURN_SECONDS = 15;
+const START_LIVES = 3;
+
+/**
+ * Tra từ điển qua proxy /api/dictionary (vercel.json · vite.config.js).
+ * Trả về "valid" | "invalid" | "error". "error" = không kiểm tra được (mất mạng,
+ * API chậm/quá tải) → KHÔNG được tính là từ sai: trước đây lỗi mạng = mất máu.
+ */
+export async function checkWord(word) {
+  if (!/^[a-z]+$/.test(word)) return "invalid";
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 6000);
   try {
-    const res = await fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${word}`);
-    return res.ok;
+    const res = await fetch(`/api/dictionary/${encodeURIComponent(word)}`, { signal: ctrl.signal });
+    if (res.ok) return "valid";
+    if (res.status === 404) return "invalid";
+    return "error";
   } catch {
-    return false;
+    return "error";
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -16,127 +31,140 @@ const STARTER_WORDS = [
   "brave", "castle", "flame", "glory", "honey",
   "knight", "lemon", "maple", "noble", "orbit",
 ];
+const NEW_LETTERS = "abcdefghijklmnoprstw";
 
+/** Thứ tự lượt = các slot sắp xếp (player1…playerN), bỏ người hết máu */
 function getNextLivingPlayer(players, currentRole) {
-  const order = ["player1", "player2", "player3", "player4"];
-  const currentIdx = order.indexOf(currentRole);
-  for (let i = 1; i <= 4; i++) {
-    const candidate = order[(currentIdx + i) % 4];
-    if (players[candidate] && players[candidate].lives > 0) {
-      return candidate;
-    }
+  const order = Object.keys(players || {}).sort();
+  const idx = order.indexOf(currentRole);
+  for (let i = 1; i <= order.length; i++) {
+    const cand = order[(idx + i) % order.length];
+    if ((players[cand]?.lives ?? 0) > 0) return cand;
   }
   return currentRole;
 }
 
-export async function startGame(roomId) {
+function buildNewGame(players) {
+  const online = onlineSlots(players);
   const firstWord = STARTER_WORDS[Math.floor(Math.random() * STARTER_WORDS.length)];
-  await update(ref(db, `rooms/${roomId}`), {
+  const now = serverNow();
+  const updates = {
     status: "playing",
-    "game/chain": [firstWord],
-    "game/usedWords": { [firstWord]: true },
-    "game/currentLetter": firstWord[firstWord.length - 1],
-    "game/turn": "player1",
-    "game/winner": null,
-    "game/startedAt": Date.now(),
-    "game/turnStartedAt": Date.now(),
+    game: {
+      chain: [firstWord],
+      chainBy: ["_start"],
+      usedWords: { [firstWord]: true },
+      currentLetter: firstWord[firstWord.length - 1],
+      turn: online[0],
+      startedAt: now,
+      turnStartedAt: now,
+      timeoutCount: 0,
+    },
+  };
+  // người offline lúc bắt đầu ngồi ngoài ván (0 máu) để không giữ lượt
+  for (const r of Object.keys(players)) {
+    updates[`players/${r}/lives`] = online.includes(r) ? START_LIVES : 0;
+    updates[`players/${r}/rematch`] = false;
+  }
+  return updates;
+}
+
+export async function startGame(roomId) {
+  return roomTx(roomId, (room, commit) => {
+    if (room.status === "playing") return; // bấm 2 lần không bắt đầu lại
+    if (onlineSlots(room.players).length < 2) return;
+    commit(buildNewGame(room.players));
   });
 }
 
-export async function submitWord(roomId, word, currentPlayer) {
-  const snapshot = await get(ref(db, `rooms/${roomId}`));
-  const room = snapshot.val();
-  const game = room.game;
+/** Lượt đang chờ đúng là lượt client đã thấy (turnKey = turnStartedAt) */
+function isSameTurn(room, role, turnKey) {
+  const g = room.game;
+  return room.status === "playing" && g?.turn === role && g.turnStartedAt === turnKey
+    && (room.players?.[role]?.lives ?? 0) > 0;
+}
+
+/** -1 máu; hết máu → loại, chuyển lượt hoặc kết thúc ván. Trả về updates. */
+function penaltyUpdates(room, role) {
   const players = room.players;
+  const lives = Math.max(0, (players[role]?.lives ?? 1) - 1);
+  const u = { [`players/${role}/lives`]: lives };
+  if (lives > 0) return u;
 
-  const nextPlayer = getNextLivingPlayer(players, currentPlayer);
-  const newChain = [...(game.chain || []), word];
+  const after = { ...players, [role]: { ...players[role], lives: 0 } };
+  const alive = Object.keys(after).filter(r => (after[r]?.lives ?? 0) > 0);
+  if (alive.length <= 1) {
+    u.status = "finished";
+    u["game/winner"] = alive[0] ?? null;
+  } else {
+    u["game/turn"] = getNextLivingPlayer(after, role);
+    u["game/turnStartedAt"] = serverNow();
+  }
+  return u;
+}
 
-  await update(ref(db, `rooms/${roomId}/game`), {
-    chain: newChain,
-    usedWords: { ...(game.usedWords || {}), [word]: true },
-    currentLetter: word[word.length - 1],
-    turn: nextPlayer,
-    turnStartedAt: Date.now(),
+/**
+ * Gửi từ hợp lệ. Kiểm tra lại MỌI luật trên trạng thái mới nhất — trước đây
+ * không kiểm tra gì, nên từ tới sau khi đã hết giờ vẫn được ghi (vừa mất máu
+ * vừa được tính từ, chuỗi sai chữ cái).
+ * @returns true nếu từ được chấp nhận
+ */
+export async function submitWord(roomId, role, word, turnKey) {
+  return roomTx(roomId, (room, commit) => {
+    if (!isSameTurn(room, role, turnKey)) return;
+    const g = room.game;
+    if (!/^[a-z]+$/.test(word) || word[0] !== g.currentLetter || g.usedWords?.[word]) return;
+    commit({
+      "game/chain": [...(g.chain || []), word],
+      "game/chainBy": [...(g.chainBy || []), role],
+      [`game/usedWords/${word}`]: true,
+      "game/currentLetter": word[word.length - 1],
+      "game/turn": getNextLivingPlayer(room.players, role),
+      "game/turnStartedAt": serverNow(),
+    });
   });
 }
 
-export async function timeoutTurn(roomId, currentPlayer) {
-  const snapshot = await get(ref(db, `rooms/${roomId}`));
-  const room = snapshot.val();
-  if (!room || room.status !== "playing") return;
-  if (room.game?.turn !== currentPlayer) return;
-
-  // Trừ máu
-  await loseLife(roomId, currentPlayer);
-
-  // Kiểm tra lại sau loseLife (có thể game đã kết thúc hoặc lượt đã chuyển)
-  const snapshot2 = await get(ref(db, `rooms/${roomId}`));
-  const room2 = snapshot2.val();
-  if (!room2 || room2.status !== "playing") return;
-  // Nếu loseLife đã chuyển lượt sang người khác thì dừng, không đổi chữ
-  if (room2.game?.turn !== currentPlayer) return;
-
-  // Giữ nguyên lượt, đổi chữ mới + tăng timeoutCount để trigger timer reset
-  const alphabet = "abcdefghijklmnoprstw";
-  const newLetter = alphabet[Math.floor(Math.random() * alphabet.length)];
-
-  await update(ref(db, `rooms/${roomId}/game`), {
-    currentLetter: newLetter,
-    turnStartedAt: Date.now(),
-    timeoutCount: (room2.game?.timeoutCount ?? 0) + 1,
+/** Từ không có trong từ điển → -1 máu (vẫn giữ lượt nếu còn máu) */
+export async function rejectWord(roomId, role, turnKey) {
+  return roomTx(roomId, (room, commit) => {
+    if (!isSameTurn(room, role, turnKey)) return;
+    commit(penaltyUpdates(room, role));
   });
 }
 
-export async function loseLife(roomId, player) {
-  const snapshot = await get(ref(db, `rooms/${roomId}/players/${player}/lives`));
-  const lives = (snapshot.val() ?? 1) - 1;
-  await set(ref(db, `rooms/${roomId}/players/${player}/lives`), lives);
-
-  if (lives <= 0) {
-    const playersSnap = await get(ref(db, `rooms/${roomId}/players`));
-    const players = playersSnap.val();
-    const alive = Object.entries(players).filter(([, p]) => p.lives > 0);
-
-    if (alive.length <= 1) {
-      const winner = alive[0]?.[0] ?? null;
-      await set(ref(db, `rooms/${roomId}/status`), "finished");
-      await set(ref(db, `rooms/${roomId}/game/winner`), winner);
-    } else {
-      const playersWithUpdated = { ...players, [player]: { ...players[player], lives: 0 } };
-      const nextPlayer = getNextLivingPlayer(playersWithUpdated, player);
-      await update(ref(db, `rooms/${roomId}/game`), {
-        turn: nextPlayer,
-        turnStartedAt: Date.now(),
-      });
+/**
+ * Hết giờ. Client của người đang tới lượt gọi ngay; client khác gọi dự phòng sau
+ * vài giây (người kia rớt mạng / tab bị treo) — trước đây chỉ người đang tới lượt
+ * xử lý nên họ mất kết nối là game đứng mãi. turnKey + transaction đảm bảo chỉ
+ * trừ máu MỘT lần.
+ */
+export async function timeoutTurn(roomId, role, turnKey) {
+  return roomTx(roomId, (room, commit) => {
+    if (!isSameTurn(room, role, turnKey)) return;
+    if (serverNow() - turnKey < (TURN_SECONDS - 1) * 1000) return; // chưa hết giờ thật
+    const u = penaltyUpdates(room, role);
+    if (u[`players/${role}/lives`] > 0) {
+      // còn máu → giữ lượt, đổi chữ mới, tính giờ lại
+      u["game/currentLetter"] = NEW_LETTERS[Math.floor(Math.random() * NEW_LETTERS.length)];
+      u["game/turnStartedAt"] = serverNow();
+      u["game/timeoutCount"] = (room.game.timeoutCount ?? 0) + 1;
     }
-  }
+    commit(u);
+  });
 }
 
-export async function requestRematch(roomId, playerRole) {
-  await set(ref(db, `rooms/${roomId}/players/${playerRole}/rematch`), true);
-
-  const snap = await get(ref(db, `rooms/${roomId}/players`));
-  const players = snap.val();
-  const allWant = Object.values(players).every(p => p.rematch === true);
-
-  if (allWant) {
-    const resetPlayers = {};
-    Object.entries(players).forEach(([role]) => {
-      resetPlayers[`players/${role}/lives`] = 3;
-      resetPlayers[`players/${role}/rematch`] = false;
-    });
-    const firstWord = STARTER_WORDS[Math.floor(Math.random() * STARTER_WORDS.length)];
-    await update(ref(db, `rooms/${roomId}`), {
-      ...resetPlayers,
-      status: "playing",
-      "game/chain": [firstWord],
-      "game/usedWords": { [firstWord]: true },
-      "game/currentLetter": firstWord[firstWord.length - 1],
-      "game/turn": "player1",
-      "game/winner": null,
-      "game/startedAt": Date.now(),
-      "game/turnStartedAt": Date.now(),
-    });
-  }
+/** Chơi lại: một transaction; chỉ cần những người còn online đồng ý */
+export async function requestRematch(roomId, role) {
+  return roomTx(roomId, (room, commit) => {
+    const players = room.players || {};
+    if (room.status !== "finished" || !players[role]) return;
+    const want = { ...players, [role]: { ...players[role], rematch: true } };
+    const online = onlineSlots(want);
+    if (online.length >= 2 && online.every(r => want[r].rematch === true)) {
+      commit(buildNewGame(want));
+    } else {
+      commit({ [`players/${role}/rematch`]: true });
+    }
+  });
 }
