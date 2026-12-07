@@ -1,5 +1,5 @@
 import { db } from "../firebase";
-import { ref, set, update, get, runTransaction } from "firebase/database";
+import { ref, runTransaction } from "firebase/database";
 
 // ─── Card definitions ───────────────────────────────────────────────────────
 
@@ -299,6 +299,12 @@ export function logDeckComposition(playerCount) {
   console.log(`================================================\n`);
 }
 
+function swapTopBottom(pile) {
+  const a = [...pile];
+  if (a.length >= 2) [a[0], a[a.length - 1]] = [a[a.length - 1], a[0]];
+  return a;
+}
+
 function shuffle(arr) {
   const a = [...arr];
   for (let i = a.length - 1; i > 0; i--) {
@@ -306,6 +312,56 @@ function shuffle(arr) {
     [a[i], a[j]] = [a[j], a[i]];
   }
   return a;
+}
+
+// ─── Transaction helper ──────────────────────────────────────────────────────
+// Mọi thao tác chạy trong MỘT transaction trên cả phòng: đọc trạng thái mới
+// nhất, kiểm tra hợp lệ, rồi ghi. Trước đây là get() rồi update() → bấm 2 lần,
+// 2 client cùng resolve, hay thao tác đến trễ đều ghi đè lên trạng thái mới.
+//
+// fn(room, commit): gọi commit(updates) với object kiểu update() đa đường dẫn
+// ("game/phase": ...). Không gọi commit → huỷ, không ghi gì.
+function setPath(obj, path, value) {
+  const keys = path.split("/");
+  let cur = obj;
+  for (let i = 0; i < keys.length - 1; i++) {
+    if (cur[keys[i]] == null || typeof cur[keys[i]] !== "object") cur[keys[i]] = {};
+    cur = cur[keys[i]];
+  }
+  const last = keys[keys.length - 1];
+  if (value === null || value === undefined) delete cur[last];
+  else cur[last] = value;
+}
+
+async function roomTx(roomId, fn) {
+  let committed = false;
+  try {
+    const res = await runTransaction(ref(db, `rooms/${roomId}`), (room) => {
+      committed = false;
+      if (room === null) return null; // chưa có cache → để SDK lấy bản server rồi gọi lại
+      let updates = null;
+      fn(room, (u) => { updates = u; });
+      if (!updates) return; // huỷ
+      for (const [path, value] of Object.entries(updates)) setPath(room, path, value);
+      committed = true;
+      return room;
+    });
+    return res.committed && committed;
+  } catch (e) {
+    console.warn("[EK] action failed:", e);
+    return false;
+  }
+}
+
+/** Cửa sổ Nope đang mở (chưa resolve) */
+function nopeOpen(game) {
+  return !!game?.nopeWindow?.open;
+}
+
+/** Lượt của playerRole, đang ở phase "play" và không có cửa sổ Nope */
+function canActNow(game, players, playerRole) {
+  return !!game && game.turn === playerRole && game.phase === "play" && !nopeOpen(game)
+    && players?.[playerRole]?.alive !== false;
 }
 
 // ─── Turn helpers ────────────────────────────────────────────────────────────
@@ -357,6 +413,7 @@ function buildResolutionUpdates(pending, game, players) {
       };
     case "shuffle":
       return {
+        "game/drawPile": shuffle(game.drawPile || []),
         "game/phase": "play",
         "game/pendingAction": null,
         "game/nopeWindow": null,
@@ -418,6 +475,7 @@ function buildResolutionUpdates(pending, game, players) {
       return { ...pending.resolutionUpdates };
     case "swap_top_bottom":
       return {
+        "game/drawPile": swapTopBottom(game.drawPile || []),
         "game/phase": "play",
         "game/pendingAction": null,
         "game/nopeWindow": null,
@@ -474,10 +532,9 @@ function buildNopedRestoreUpdates(pending, game, players) {
 
 // ─── Game actions ────────────────────────────────────────────────────────────
 
-export async function startGame(roomId) {
-  const snap = await get(ref(db, `rooms/${roomId}/players`));
-  const players = snap.val();
-  const roles = Object.keys(players).sort();
+function buildNewGameUpdates(players) {
+  // Chỉ chia bài cho người còn online; người offline ngồi ngoài ván này
+  const roles = Object.keys(players).filter(r => players[r]?.online !== false).sort();
   const playerCount = roles.length;
 
   let deck = shuffle(buildBaseDeck(playerCount));
@@ -523,476 +580,578 @@ export async function startGame(roomId) {
   const startRole = roles[Math.floor(Math.random() * roles.length)];
 
   const playerUpdates = {};
-  for (const role of roles) {
-    playerUpdates[`players/${role}/hand`] = hands[role];
-    playerUpdates[`players/${role}/alive`] = true;
+  for (const role of Object.keys(players)) {
+    const inGame = roles.includes(role);
+    playerUpdates[`players/${role}/hand`] = inGame ? hands[role] : [];
+    playerUpdates[`players/${role}/alive`] = inGame;
+    playerUpdates[`players/${role}/rematch`] = false;
   }
 
-  await update(ref(db, `rooms/${roomId}`), {
+  return {
     ...playerUpdates,
     status: "playing",
-    "game/drawPile": deck,
-    "game/discardPile": [],
-    "game/turn": startRole,
-    "game/attackStack": 0,
-    "game/pendingAction": null,
-    "game/seeTheFuture": null,
-    "game/nopeChain": [],
-    "game/nopeWindow": null, // null = no nope window open
-    "game/winner": null,
-    "game/log": [`Game started! ${players[startRole].name} goes first.`],
-    "game/phase": "play",
+    // ghi đè CẢ node game → không sót seeTheFuture / alterTheFuture / winner của ván trước
+    game: {
+      drawPile: deck,
+      discardPile: [],
+      turn: startRole,
+      attackStack: 0,
+      nopeChain: [],
+      log: [`Game started! ${players[startRole].name} goes first.`],
+      phase: "play",
+    },
+  };
+}
+
+export async function startGame(roomId) {
+  return roomTx(roomId, (room, commit) => {
+    if (room.status === "playing") return; // chủ phòng bấm 2 lần → không chia bài lại
+    const online = Object.values(room.players || {}).filter(p => p?.online !== false);
+    if (online.length < 2) return;
+    commit(buildNewGameUpdates(room.players));
   });
 }
 
 export async function playCard(roomId, playerRole, cardId, extraData = {}) {
-  const snap = await get(ref(db, `rooms/${roomId}`));
-  const room = snap.val();
-  const { game, players } = room;
-  const hand = players[playerRole].hand || [];
-  const cardIdx = hand.findIndex(c => c.id === cardId);
-  if (cardIdx === -1) return;
-  const card = hand[cardIdx];
-  const newHand = hand.filter((_, i) => i !== cardIdx);
-  const discard = [...(game.discardPile || []), { ...card, marked: false }];
-  const logBase = `${players[playerRole].name} played ${CARD_META[card.type]?.label ?? card.type}.`;
+  return roomTx(roomId, (room, commit) => {
+    const { game, players } = room;
+    if (!game || !players?.[playerRole] || players[playerRole].alive === false) return;
+    const hand = players[playerRole].hand || [];
+    const cardIdx = hand.findIndex(c => c.id === cardId);
+    if (cardIdx === -1) return;
+    const card = hand[cardIdx];
+    const newHand = hand.filter((_, i) => i !== cardIdx);
+    const discard = [...(game.discardPile || []), { ...card, marked: false }];
+    const logBase = `${players[playerRole].name} played ${CARD_META[card.type]?.label ?? card.type}.`;
 
-  // ── NOPE: can be played by ANYONE during a nope window ──
-  if (card.type === CARD_TYPES.NOPE) {
-    const prev = game.pendingAction;
-    if (!prev) return; // nothing to nope
+    // ── NOPE: can be played by ANYONE during a nope window ──
+    if (card.type === CARD_TYPES.NOPE) {
+      const prev = game.pendingAction;
+      // Chỉ Nope được khi cửa sổ Nope ĐANG MỞ. Trước đây chỉ cần có pendingAction
+      // → Nope được cả lúc đang gỡ bom (phase "defuse") và làm quả bom biến mất.
+      if (!prev || !nopeOpen(game)) return;
 
-    const nopeChain = [...(game.nopeChain || []), { by: playerRole, cardId: card.id }];
-    const nopeCount = nopeChain.length;
-    const isEffective = nopeCount % 2 === 1; // odd = action canceled
+      const nopeChain = [...(game.nopeChain || []), { by: playerRole, cardId: card.id }];
+      const nopeCount = nopeChain.length;
+      const isEffective = nopeCount % 2 === 1; // odd = action canceled
 
-    const logMsg = isEffective
-      ? `🚫 ${players[playerRole].name} Noped! Action canceled.`
-      : `↩️ ${players[playerRole].name} Noped the Nope! Action restored.`;
-
-    const updatedPlayers = { ...players, [playerRole]: { ...players[playerRole], hand: newHand } };
-    const canCounterNope = anyPlayerHasNope(updatedPlayers, playerRole);
-
-    if (canCounterNope) {
-      // Còn người có thể counter-nope → mở/giữ nope window như cũ
-      await update(ref(db, `rooms/${roomId}`), {
-        [`players/${playerRole}/hand`]: newHand,
-        "game/discardPile": discard,
-        "game/nopeChain": nopeChain,
-        "game/nopeWindow": {
-          open: true,
-          expiresAt: Date.now() + 5000,
-          pendingType: prev.type,
-          isCurrentlyNoped: isEffective,
-        },
-        "game/phase": isEffective
-          ? "nope_window"
-          : (prev?.nopeWindowPhase || "play"),
-        "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
-      });
-    } else {
-      // Không ai còn Nope → resolve ngay, khỏi chờ
-      const resolutionUpdates = isEffective
-        ? buildNopedRestoreUpdates(prev, game, updatedPlayers)
-        : buildResolutionUpdates(prev, game, updatedPlayers);
-
-      const logEntries = isEffective
-        ? ["🚫 Action was Noped!", logMsg, ...(game.log || [])]
-        : [logMsg, ...(game.log || [])];
-
-      await update(ref(db, `rooms/${roomId}`), {
-        [`players/${playerRole}/hand`]: newHand,
-        "game/discardPile": discard,
-        ...resolutionUpdates,
-        "game/log": logEntries.slice(0, 20),
-      });
-    }
-    return;
-  }
-
-  // ── PAIR CAT CARDS ──
-  if (CAT_CARD_TYPES.has(card.type) && extraData.isPair) {
-    const partnerIdx = hand.findIndex(c => c.type === card.type && c.id !== cardId);
-    if (partnerIdx === -1) return; // no pair
-    const partnerCard = hand[partnerIdx];
-    const finalHand = newHand.filter(c => c.id !== partnerCard.id);
-    const pairDiscard = [...(game.discardPile || []), card, partnerCard];
-    const logMsg = `${players[playerRole].name} played a pair of ${CARD_META[card.type]?.label ?? card.type}!`;
-
-    const pendingObj = {
-      type: "pair",
-      by: playerRole,
-      cardType: card.type,
-      savedAttackStack: game.attackStack || 0,
-      savedTurn: game.turn,
-      nopeWindowPhase: "pair_target",
-    };
-
-    const updatedPlayers = { ...players, [playerRole]: { ...players[playerRole], hand: finalHand } };
-    const canNope = anyPlayerHasNope(updatedPlayers, playerRole);
-
-    if (canNope) {
-      await update(ref(db, `rooms/${roomId}`), {
-        [`players/${playerRole}/hand`]: finalHand,
-        "game/discardPile": pairDiscard,
-        "game/phase": "pair_target",
-        "game/nopeChain": [],
-        "game/nopeWindow": {
-          open: true,
-          expiresAt: Date.now() + 5000,
-          pendingType: "pair",
-          isCurrentlyNoped: false,
-        },
-        "game/pendingAction": pendingObj,
-        "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
-      });
-    } else {
-      await update(ref(db, `rooms/${roomId}`), {
-        [`players/${playerRole}/hand`]: finalHand,
-        "game/discardPile": pairDiscard,
-        "game/pendingAction": pendingObj,
-        ...buildResolutionUpdates(pendingObj, game),
-        "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
-      });
-    }
-    return;
-  }
-
-  // ── TRIPLE CAT CARDS ──
-  if (CAT_CARD_TYPES.has(card.type) && extraData.isTriple) {
-    const tripleSiblings = hand.filter(c => c.type === card.type && c.id !== cardId);
-    if (tripleSiblings.length < 2) return;
-    const siblingA = tripleSiblings[0];
-    const siblingB = tripleSiblings[1];
-    const finalHand = newHand.filter(c => c.id !== siblingA.id && c.id !== siblingB.id);
-    const tripleDiscard = [...(game.discardPile || []), card, siblingA, siblingB];
-    const logMsg = `${players[playerRole].name} played 3x ${CARD_META[card.type]?.label ?? card.type} — steal any card!`;
-
-    const pendingObj = {
-      type: "triple",
-      by: playerRole,
-      cardType: card.type,
-      savedAttackStack: game.attackStack || 0,
-      savedTurn: game.turn,
-      nopeWindowPhase: "triple_target",
-    };
-
-    const updatedPlayers = { ...players, [playerRole]: { ...players[playerRole], hand: finalHand } };
-    const canNope = anyPlayerHasNope(updatedPlayers, playerRole);
-
-    if (canNope) {
-      await update(ref(db, `rooms/${roomId}`), {
-        [`players/${playerRole}/hand`]: finalHand,
-        "game/discardPile": tripleDiscard,
-        "game/phase": "triple_target",
-        "game/nopeChain": [],
-        "game/nopeWindow": {
-          open: true,
-          expiresAt: Date.now() + 5000,
-          pendingType: "triple",
-          isCurrentlyNoped: false,
-        },
-        "game/pendingAction": pendingObj,
-        "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
-      });
-    } else {
-      await update(ref(db, `rooms/${roomId}`), {
-        [`players/${playerRole}/hand`]: finalHand,
-        "game/discardPile": tripleDiscard,
-        "game/pendingAction": pendingObj,
-        ...buildResolutionUpdates(pendingObj, game),
-        "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
-      });
-    }
-    return;
-  }
-
-  // ── SINGLE CAT CARD: do nothing, show hint ──
-  if (CAT_CARD_TYPES.has(card.type)) {
-    // Restore card to hand — don't consume it
-    return;
-  }
-
-  switch (card.type) {
-    case CARD_TYPES.SKIP: {
-      const turnsOwed = Math.max(0, (game.attackStack || 0) - 1);
-      const nextPlayer = turnsOwed > 0 ? playerRole : getNextLivingPlayer(players, playerRole);
-      const pendingObj = {
-        type: "skip",
-        by: playerRole,
-        resolvedTurn: nextPlayer,
-        resolvedAttackStack: turnsOwed,
-        savedAttackStack: game.attackStack || 0,
-        savedTurn: game.turn,
-        nopeWindowPhase: "play",
-      };
+      const logMsg = isEffective
+        ? `🚫 ${players[playerRole].name} Noped! Action canceled.`
+        : `↩️ ${players[playerRole].name} Noped the Nope! Action restored.`;
 
       const updatedPlayers = { ...players, [playerRole]: { ...players[playerRole], hand: newHand } };
-      const canNope = anyPlayerHasNope(updatedPlayers, playerRole);
+      const canCounterNope = anyPlayerHasNope(updatedPlayers, playerRole);
 
-      if (canNope) {
-        await update(ref(db, `rooms/${roomId}`), {
+      if (canCounterNope) {
+        // Còn người có thể counter-nope → mở/giữ nope window như cũ
+        commit({
           [`players/${playerRole}/hand`]: newHand,
           "game/discardPile": discard,
-          "game/turn": nextPlayer,
-          "game/attackStack": turnsOwed,
-          "game/phase": "nope_window",
-          "game/nopeChain": [],
+          "game/nopeChain": nopeChain,
           "game/nopeWindow": {
             open: true,
             expiresAt: Date.now() + 5000,
-            pendingType: "skip",
-            isCurrentlyNoped: false,
+            pendingType: prev.type,
+            isCurrentlyNoped: isEffective,
           },
-          "game/pendingAction": pendingObj,
-          "game/log": [logBase + " Turn skipped.", ...(game.log || [])].slice(0, 20),
+          "game/phase": isEffective
+            ? "nope_window"
+            : (prev?.nopeWindowPhase || "play"),
+          "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
         });
       } else {
-        await update(ref(db, `rooms/${roomId}`), {
+        // Không ai còn Nope → resolve ngay, khỏi chờ
+        const resolutionUpdates = isEffective
+          ? buildNopedRestoreUpdates(prev, game, updatedPlayers)
+          : buildResolutionUpdates(prev, game, updatedPlayers);
+
+        const logEntries = isEffective
+          ? ["🚫 Action was Noped!", logMsg, ...(game.log || [])]
+          : [logMsg, ...(game.log || [])];
+
+        commit({
           [`players/${playerRole}/hand`]: newHand,
           "game/discardPile": discard,
-          ...buildResolutionUpdates(pendingObj, game),
-          "game/log": [logBase + " Turn skipped.", ...(game.log || [])].slice(0, 20),
+          ...resolutionUpdates,
+          "game/log": logEntries.slice(0, 20),
         });
       }
-      break;
+      return;
     }
 
-    case CARD_TYPES.ATTACK: {
-      const nextPlayer = getNextLivingPlayer(players, playerRole);
-      const newStack = (game.attackStack || 0) + 2;
+    // Mọi lá khác: phải đúng lượt, phase "play", không có cửa sổ Nope đang mở
+    if (!canActNow(game, players, playerRole)) return;
+
+    // ── PAIR CAT CARDS ──
+    if (CAT_CARD_TYPES.has(card.type) && extraData.isPair) {
+      const partnerIdx = hand.findIndex(c => c.type === card.type && c.id !== cardId);
+      if (partnerIdx === -1) return; // no pair
+      const partnerCard = hand[partnerIdx];
+      const finalHand = newHand.filter(c => c.id !== partnerCard.id);
+      const pairDiscard = [...(game.discardPile || []), card, partnerCard];
+      const logMsg = `${players[playerRole].name} played a pair of ${CARD_META[card.type]?.label ?? card.type}!`;
+
       const pendingObj = {
-        type: "attack",
+        type: "pair",
         by: playerRole,
-        resolvedTurn: nextPlayer,
-        resolvedAttackStack: newStack,
+        cardType: card.type,
         savedAttackStack: game.attackStack || 0,
         savedTurn: game.turn,
-        nopeWindowPhase: "play",
+        nopeWindowPhase: "pair_target",
       };
 
-      const updatedPlayers = { ...players, [playerRole]: { ...players[playerRole], hand: newHand } };
+      const updatedPlayers = { ...players, [playerRole]: { ...players[playerRole], hand: finalHand } };
       const canNope = anyPlayerHasNope(updatedPlayers, playerRole);
-      const logMsg = logBase + ` ${players[nextPlayer].name} must take ${newStack} turns!`;
 
       if (canNope) {
-        await update(ref(db, `rooms/${roomId}`), {
-          [`players/${playerRole}/hand`]: newHand,
-          "game/discardPile": discard,
-          "game/phase": "nope_window",
+        commit({
+          [`players/${playerRole}/hand`]: finalHand,
+          "game/discardPile": pairDiscard,
+          "game/phase": "pair_target",
           "game/nopeChain": [],
           "game/nopeWindow": {
             open: true,
             expiresAt: Date.now() + 5000,
-            pendingType: "attack",
+            pendingType: "pair",
             isCurrentlyNoped: false,
           },
           "game/pendingAction": pendingObj,
           "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
         });
       } else {
-        await update(ref(db, `rooms/${roomId}`), {
-          [`players/${playerRole}/hand`]: newHand,
-          "game/discardPile": discard,
+        commit({
+          [`players/${playerRole}/hand`]: finalHand,
+          "game/discardPile": pairDiscard,
+          "game/pendingAction": pendingObj,
           ...buildResolutionUpdates(pendingObj, game),
           "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
         });
       }
-      break;
+      return;
     }
 
-    case CARD_TYPES.FAVOR: {
-      const { targetRole } = extraData;
-      if (!targetRole) {
-        // Phase: active player chooses who to favor (giữ nguyên, không có nope window)
-        await update(ref(db, `rooms/${roomId}`), {
-          [`players/${playerRole}/hand`]: newHand,
-          "game/discardPile": discard,
-          "game/phase": "favor_choose_target",
+    // ── TRIPLE CAT CARDS ──
+    if (CAT_CARD_TYPES.has(card.type) && extraData.isTriple) {
+      const tripleSiblings = hand.filter(c => c.type === card.type && c.id !== cardId);
+      if (tripleSiblings.length < 2) return;
+      const siblingA = tripleSiblings[0];
+      const siblingB = tripleSiblings[1];
+      const finalHand = newHand.filter(c => c.id !== siblingA.id && c.id !== siblingB.id);
+      const tripleDiscard = [...(game.discardPile || []), card, siblingA, siblingB];
+      const logMsg = `${players[playerRole].name} played 3x ${CARD_META[card.type]?.label ?? card.type} — steal any card!`;
+
+      const pendingObj = {
+        type: "triple",
+        by: playerRole,
+        cardType: card.type,
+        savedAttackStack: game.attackStack || 0,
+        savedTurn: game.turn,
+        nopeWindowPhase: "triple_target",
+      };
+
+      const updatedPlayers = { ...players, [playerRole]: { ...players[playerRole], hand: finalHand } };
+      const canNope = anyPlayerHasNope(updatedPlayers, playerRole);
+
+      if (canNope) {
+        commit({
+          [`players/${playerRole}/hand`]: finalHand,
+          "game/discardPile": tripleDiscard,
+          "game/phase": "triple_target",
           "game/nopeChain": [],
-          "game/nopeWindow": null,
-          "game/pendingAction": {
-            type: "favor",
-            by: playerRole,
-            savedAttackStack: game.attackStack || 0,
-            savedTurn: game.turn,
-            nopeWindowPhase: "play",
+          "game/nopeWindow": {
+            open: true,
+            expiresAt: Date.now() + 5000,
+            pendingType: "triple",
+            isCurrentlyNoped: false,
           },
-          "game/log": [logBase, ...(game.log || [])].slice(0, 20),
+          "game/pendingAction": pendingObj,
+          "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
         });
       } else {
+        commit({
+          [`players/${playerRole}/hand`]: finalHand,
+          "game/discardPile": tripleDiscard,
+          "game/pendingAction": pendingObj,
+          ...buildResolutionUpdates(pendingObj, game),
+          "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
+        });
+      }
+      return;
+    }
+
+    // ── SINGLE CAT CARD: do nothing, show hint ──
+    if (CAT_CARD_TYPES.has(card.type)) {
+      // Restore card to hand — don't consume it
+      return;
+    }
+
+    switch (card.type) {
+      case CARD_TYPES.SKIP: {
+        const turnsOwed = Math.max(0, (game.attackStack || 0) - 1);
+        const nextPlayer = turnsOwed > 0 ? playerRole : getNextLivingPlayer(players, playerRole);
         const pendingObj = {
-          type: "favor",
+          type: "skip",
           by: playerRole,
-          target: targetRole,
+          resolvedTurn: nextPlayer,
+          resolvedAttackStack: turnsOwed,
           savedAttackStack: game.attackStack || 0,
           savedTurn: game.turn,
-          nopeWindowPhase: "favor_give",
+          nopeWindowPhase: "play",
         };
-        const canNope = anyPlayerHasNope(players, playerRole); // hand đã được trừ ở step 1
-        const logMsg = logBase + ` ${players[targetRole].name} must give a card.`;
+
+        const updatedPlayers = { ...players, [playerRole]: { ...players[playerRole], hand: newHand } };
+        const canNope = anyPlayerHasNope(updatedPlayers, playerRole);
 
         if (canNope) {
-          await update(ref(db, `rooms/${roomId}`), {
+          commit({
+            [`players/${playerRole}/hand`]: newHand,
+            "game/discardPile": discard,
+            "game/turn": nextPlayer,
+            "game/attackStack": turnsOwed,
             "game/phase": "nope_window",
             "game/nopeChain": [],
             "game/nopeWindow": {
               open: true,
               expiresAt: Date.now() + 5000,
-              pendingType: "favor",
+              pendingType: "skip",
+              isCurrentlyNoped: false,
+            },
+            "game/pendingAction": pendingObj,
+            "game/log": [logBase + " Turn skipped.", ...(game.log || [])].slice(0, 20),
+          });
+        } else {
+          commit({
+            [`players/${playerRole}/hand`]: newHand,
+            "game/discardPile": discard,
+            ...buildResolutionUpdates(pendingObj, game),
+            "game/log": [logBase + " Turn skipped.", ...(game.log || [])].slice(0, 20),
+          });
+        }
+        break;
+      }
+
+      case CARD_TYPES.ATTACK: {
+        const nextPlayer = getNextLivingPlayer(players, playerRole);
+        const newStack = (game.attackStack || 0) + 2;
+        const pendingObj = {
+          type: "attack",
+          by: playerRole,
+          resolvedTurn: nextPlayer,
+          resolvedAttackStack: newStack,
+          savedAttackStack: game.attackStack || 0,
+          savedTurn: game.turn,
+          nopeWindowPhase: "play",
+        };
+
+        const updatedPlayers = { ...players, [playerRole]: { ...players[playerRole], hand: newHand } };
+        const canNope = anyPlayerHasNope(updatedPlayers, playerRole);
+        const logMsg = logBase + ` ${players[nextPlayer].name} must take ${newStack} turns!`;
+
+        if (canNope) {
+          commit({
+            [`players/${playerRole}/hand`]: newHand,
+            "game/discardPile": discard,
+            "game/phase": "nope_window",
+            "game/nopeChain": [],
+            "game/nopeWindow": {
+              open: true,
+              expiresAt: Date.now() + 5000,
+              pendingType: "attack",
               isCurrentlyNoped: false,
             },
             "game/pendingAction": pendingObj,
             "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
           });
         } else {
-          await update(ref(db, `rooms/${roomId}`), {
-            "game/pendingAction": pendingObj,
+          commit({
+            [`players/${playerRole}/hand`]: newHand,
+            "game/discardPile": discard,
             ...buildResolutionUpdates(pendingObj, game),
             "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
           });
         }
+        break;
       }
-      break;
-    }
 
-    case CARD_TYPES.SHUFFLE: {
-      const shuffled = shuffle(game.drawPile || []);
-      const pendingObj = {
-        type: "shuffle",
-        by: playerRole,
-        shuffledPile: shuffled,
-        originalPile: game.drawPile || [],
-        savedAttackStack: game.attackStack || 0,
-        savedTurn: game.turn,
-        nopeWindowPhase: "play",
-      };
+      case CARD_TYPES.FAVOR: {
+        const { targetRole } = extraData;
+        if (!targetRole) {
+          // Phase: active player chooses who to favor (giữ nguyên, không có nope window)
+          commit({
+            [`players/${playerRole}/hand`]: newHand,
+            "game/discardPile": discard,
+            "game/phase": "favor_choose_target",
+            "game/nopeChain": [],
+            "game/nopeWindow": null,
+            "game/pendingAction": {
+              type: "favor",
+              by: playerRole,
+              savedAttackStack: game.attackStack || 0,
+              savedTurn: game.turn,
+              nopeWindowPhase: "play",
+            },
+            "game/log": [logBase, ...(game.log || [])].slice(0, 20),
+          });
+        } else {
+          const pendingObj = {
+            type: "favor",
+            by: playerRole,
+            target: targetRole,
+            savedAttackStack: game.attackStack || 0,
+            savedTurn: game.turn,
+            nopeWindowPhase: "favor_give",
+          };
+          const canNope = anyPlayerHasNope(players, playerRole); // hand đã được trừ ở step 1
+          const logMsg = logBase + ` ${players[targetRole].name} must give a card.`;
 
-      const updatedPlayers = { ...players, [playerRole]: { ...players[playerRole], hand: newHand } };
-      const canNope = anyPlayerHasNope(updatedPlayers, playerRole);
-
-      if (canNope) {
-        await update(ref(db, `rooms/${roomId}`), {
-          [`players/${playerRole}/hand`]: newHand,
-          "game/discardPile": discard,
-          "game/drawPile": shuffled,
-          "game/phase": "nope_window",
-          "game/nopeChain": [],
-          "game/nopeWindow": {
-            open: true,
-            expiresAt: Date.now() + 5000,
-            pendingType: "shuffle",
-            isCurrentlyNoped: false,
-          },
-          "game/pendingAction": pendingObj,
-          "game/log": [logBase, ...(game.log || [])].slice(0, 20),
-        });
-      } else {
-        await update(ref(db, `rooms/${roomId}`), {
-          [`players/${playerRole}/hand`]: newHand,
-          "game/discardPile": discard,
-          "game/drawPile": shuffled,
-          ...buildResolutionUpdates(pendingObj, game),
-          "game/log": [logBase, ...(game.log || [])].slice(0, 20),
-        });
+          if (canNope) {
+            commit({
+              "game/phase": "nope_window",
+              "game/nopeChain": [],
+              "game/nopeWindow": {
+                open: true,
+                expiresAt: Date.now() + 5000,
+                pendingType: "favor",
+                isCurrentlyNoped: false,
+              },
+              "game/pendingAction": pendingObj,
+              "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
+            });
+          } else {
+            commit({
+              "game/pendingAction": pendingObj,
+              ...buildResolutionUpdates(pendingObj, game),
+              "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
+            });
+          }
+        }
+        break;
       }
-      break;
-    }
 
-    case CARD_TYPES.SEE_THE_FUTURE: {
-      const top3 = (game.drawPile || []).slice(-3).reverse();
-      const pendingObj = {
-        type: "see_the_future",
-        by: playerRole,
-        top3,
-        savedAttackStack: game.attackStack || 0,
-        savedTurn: game.turn,
-        nopeWindowPhase: "play",
-      };
+      case CARD_TYPES.SHUFFLE: {
+        const shuffled = shuffle(game.drawPile || []);
+        const pendingObj = {
+          type: "shuffle",
+          by: playerRole,
+          savedAttackStack: game.attackStack || 0,
+          savedTurn: game.turn,
+          nopeWindowPhase: "play",
+        };
 
-      const updatedPlayers = { ...players, [playerRole]: { ...players[playerRole], hand: newHand } };
-      const canNope = anyPlayerHasNope(updatedPlayers, playerRole);
+        const updatedPlayers = { ...players, [playerRole]: { ...players[playerRole], hand: newHand } };
+        const canNope = anyPlayerHasNope(updatedPlayers, playerRole);
 
-      if (canNope) {
-        await update(ref(db, `rooms/${roomId}`), {
-          [`players/${playerRole}/hand`]: newHand,
-          "game/discardPile": discard,
-          "game/phase": "nope_window",
-          "game/nopeChain": [],
-          "game/nopeWindow": {
-            open: true,
-            expiresAt: Date.now() + 5000,
-            pendingType: "see_the_future",
-            isCurrentlyNoped: false,
-          },
-          "game/pendingAction": pendingObj,
-          "game/log": [logBase, ...(game.log || [])].slice(0, 20),
-        });
-      } else {
-        await update(ref(db, `rooms/${roomId}`), {
-          [`players/${playerRole}/hand`]: newHand,
-          "game/discardPile": discard,
-          ...buildResolutionUpdates(pendingObj, game),
-          "game/log": [logBase, ...(game.log || [])].slice(0, 20),
-        });
+        if (canNope) {
+          commit({
+            [`players/${playerRole}/hand`]: newHand,
+            "game/discardPile": discard,
+            "game/phase": "nope_window",
+            "game/nopeChain": [],
+            "game/nopeWindow": {
+              open: true,
+              expiresAt: Date.now() + 5000,
+              pendingType: "shuffle",
+              isCurrentlyNoped: false,
+            },
+            "game/pendingAction": pendingObj,
+            "game/log": [logBase, ...(game.log || [])].slice(0, 20),
+          });
+        } else {
+          commit({
+            [`players/${playerRole}/hand`]: newHand,
+            "game/discardPile": discard,
+            "game/drawPile": shuffled,
+            ...buildResolutionUpdates(pendingObj, game),
+            "game/log": [logBase, ...(game.log || [])].slice(0, 20),
+          });
+        }
+        break;
       }
-      break;
-    }
 
-    case CARD_TYPES.ALTER_THE_FUTURE: {
-      const top3 = (game.drawPile || []).slice(-3).reverse();
-      const pendingObj = {
-        type: "alter_the_future",
-        by: playerRole,
-        top3,
-        savedAttackStack: game.attackStack || 0,
-        savedTurn: game.turn,
-        nopeWindowPhase: "play",
-      };
+      case CARD_TYPES.SEE_THE_FUTURE: {
+        const top3 = (game.drawPile || []).slice(-3).reverse();
+        const pendingObj = {
+          type: "see_the_future",
+          by: playerRole,
+          top3,
+          savedAttackStack: game.attackStack || 0,
+          savedTurn: game.turn,
+          nopeWindowPhase: "play",
+        };
 
-      const updatedPlayers = { ...players, [playerRole]: { ...players[playerRole], hand: newHand } };
-      const canNope = anyPlayerHasNope(updatedPlayers, playerRole);
-      const logMsg = logBase + " Peek at 3 cards and rearrange!";
+        const updatedPlayers = { ...players, [playerRole]: { ...players[playerRole], hand: newHand } };
+        const canNope = anyPlayerHasNope(updatedPlayers, playerRole);
 
-      if (canNope) {
-        await update(ref(db, `rooms/${roomId}`), {
-          [`players/${playerRole}/hand`]: newHand,
-          "game/discardPile": discard,
-          "game/phase": "nope_window",
-          "game/nopeChain": [],
-          "game/nopeWindow": {
-            open: true,
-            expiresAt: Date.now() + 5000,
-            pendingType: "alter_the_future",
-            isCurrentlyNoped: false,
-          },
-          "game/pendingAction": pendingObj,
-          "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
-        });
-      } else {
-        await update(ref(db, `rooms/${roomId}`), {
-          [`players/${playerRole}/hand`]: newHand,
-          "game/discardPile": discard,
-          ...buildResolutionUpdates(pendingObj, game),
-          "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
-        });
+        if (canNope) {
+          commit({
+            [`players/${playerRole}/hand`]: newHand,
+            "game/discardPile": discard,
+            "game/phase": "nope_window",
+            "game/nopeChain": [],
+            "game/nopeWindow": {
+              open: true,
+              expiresAt: Date.now() + 5000,
+              pendingType: "see_the_future",
+              isCurrentlyNoped: false,
+            },
+            "game/pendingAction": pendingObj,
+            "game/log": [logBase, ...(game.log || [])].slice(0, 20),
+          });
+        } else {
+          commit({
+            [`players/${playerRole}/hand`]: newHand,
+            "game/discardPile": discard,
+            ...buildResolutionUpdates(pendingObj, game),
+            "game/log": [logBase, ...(game.log || [])].slice(0, 20),
+          });
+        }
+        break;
       }
-      break;
-    }
 
-    case CARD_TYPES.DRAW_FROM_BOTTOM: {
-      const drawPile = [...(game.drawPile || [])];
-      if (drawPile.length === 0) break;
+      case CARD_TYPES.ALTER_THE_FUTURE: {
+        const top3 = (game.drawPile || []).slice(-3).reverse();
+        const pendingObj = {
+          type: "alter_the_future",
+          by: playerRole,
+          top3,
+          savedAttackStack: game.attackStack || 0,
+          savedTurn: game.turn,
+          nopeWindowPhase: "play",
+        };
 
-      // Draw from bottom = index 0
-      const drawnCard = drawPile.shift();
-      const handAfterPlay = newHand; // hand sau khi đã bỏ lá Draw From Bottom
+        const updatedPlayers = { ...players, [playerRole]: { ...players[playerRole], hand: newHand } };
+        const canNope = anyPlayerHasNope(updatedPlayers, playerRole);
+        const logMsg = logBase + " Peek at 3 cards and rearrange!";
 
-      let resolutionUpdates;
-      let logMsg;
+        if (canNope) {
+          commit({
+            [`players/${playerRole}/hand`]: newHand,
+            "game/discardPile": discard,
+            "game/phase": "nope_window",
+            "game/nopeChain": [],
+            "game/nopeWindow": {
+              open: true,
+              expiresAt: Date.now() + 5000,
+              pendingType: "alter_the_future",
+              isCurrentlyNoped: false,
+            },
+            "game/pendingAction": pendingObj,
+            "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
+          });
+        } else {
+          commit({
+            [`players/${playerRole}/hand`]: newHand,
+            "game/discardPile": discard,
+            ...buildResolutionUpdates(pendingObj, game),
+            "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
+          });
+        }
+        break;
+      }
 
-      if (drawnCard.type === CARD_TYPES.EXPLODING_KITTEN) {
-        if (hasStreakingKitten(handAfterPlay) && !hasHiddenExplodingKitten(handAfterPlay)) {
+      case CARD_TYPES.DRAW_FROM_BOTTOM: {
+        const drawPile = [...(game.drawPile || [])];
+        if (drawPile.length === 0) break;
+
+        // Draw from bottom = index 0
+        const drawnCard = drawPile.shift();
+        const handAfterPlay = newHand; // hand sau khi đã bỏ lá Draw From Bottom
+
+        let resolutionUpdates;
+        let logMsg;
+
+        if (drawnCard.type === CARD_TYPES.EXPLODING_KITTEN) {
+          if (hasStreakingKitten(handAfterPlay) && !hasHiddenExplodingKitten(handAfterPlay)) {
+            const turnsOwed = Math.max(0, (game.attackStack || 0) - 1);
+            const nextPlayer = turnsOwed > 0 ? playerRole : getNextLivingPlayer(players, playerRole);
+            resolutionUpdates = {
+              [`players/${playerRole}/hand`]: [...handAfterPlay, drawnCard],
+              "game/drawPile": drawPile,
+              "game/discardPile": discard,
+              "game/turn": nextPlayer,
+              "game/attackStack": turnsOwed,
+              "game/phase": "play",
+              "game/nopeWindow": null,
+              "game/nopeChain": [],
+              "game/pendingAction": null,
+           };
+           logMsg = logBase + " Drew from the bottom.";
+          } 
+          else {
+            const defuseIdx = handAfterPlay.findIndex(c => c.type === CARD_TYPES.DEFUSE);
+            if (defuseIdx !== -1) {
+              // Có Defuse → gỡ bom, chờ đặt lại vào bộ bài
+              const handAfterDefuse = handAfterPlay.filter((_, i) => i !== defuseIdx);
+              resolutionUpdates = {
+                [`players/${playerRole}/hand`]: handAfterDefuse,
+                "game/drawPile": drawPile,
+                "game/discardPile": [...discard, handAfterPlay[defuseIdx]],
+                "game/phase": "defuse",
+                "game/nopeWindow": null,
+                "game/nopeChain": [],
+                "game/pendingAction": { type: "defuse", by: playerRole, bomb: drawnCard },
+              };
+              logMsg = logBase + " Drew the Exploding Kitten from the bottom! Used Defuse 💣";
+            } else {
+              // Không có Defuse → nổ
+              const newPlayers = { ...players, [playerRole]: { ...players[playerRole], alive: false } };
+              const nextPlayer = getNextLivingPlayer(newPlayers, playerRole);
+              const aliveRoles = Object.keys(players).filter(r => r !== playerRole && players[r].alive !== false);
+              resolutionUpdates = {
+                [`players/${playerRole}/hand`]: [],
+                [`players/${playerRole}/alive`]: false,
+                "game/drawPile": drawPile,
+                "game/discardPile": [...discard, drawnCard],
+                "game/turn": nextPlayer,
+                "game/attackStack": 0,
+                "game/phase": "play",
+                "game/nopeWindow": null,
+                "game/nopeChain": [],
+                "game/pendingAction": null,
+              };
+              if (aliveRoles.length <= 1) {
+                resolutionUpdates["game/winner"] = aliveRoles[0] || null;
+                resolutionUpdates["status"] = "finished";
+              }
+              logMsg = `💥 ${players[playerRole].name} drew the Exploding Kitten from the bottom and exploded!`;
+            }
+          }
+        } else if (drawnCard.type === CARD_TYPES.IMPLODING_KITTEN && drawnCard.faceUp) {
+          // Imploding Kitten đã lật mặt ở đáy → nổ ngay, không thể Defuse
+          const newPlayers = { ...players, [playerRole]: { ...players[playerRole], alive: false } };
+          const nextPlayer = getNextLivingPlayer(newPlayers, playerRole);
+          const aliveRoles = Object.keys(players).filter(r => r !== playerRole && players[r].alive !== false);
+          resolutionUpdates = {
+            [`players/${playerRole}/hand`]: [],
+            [`players/${playerRole}/alive`]: false,
+            "game/drawPile": drawPile,
+            "game/discardPile": [...discard, drawnCard],
+            "game/turn": nextPlayer,
+            "game/attackStack": 0,
+            "game/phase": "play",
+            "game/nopeWindow": null,
+            "game/nopeChain": [],
+            "game/pendingAction": null,
+          };
+          if (aliveRoles.length <= 1) {
+            resolutionUpdates["game/winner"] = aliveRoles[0] || null;
+            resolutionUpdates["status"] = "finished";
+          }
+          logMsg = `💀 ${players[playerRole].name} drew the face-up Imploding Kitten from the bottom and imploded!`;
+        } else if (drawnCard.type === CARD_TYPES.IMPLODING_KITTEN) {
+          // Imploding Kitten còn úp mặt → phải đặt lại lên bộ bài, mặt up
+          resolutionUpdates = {
+            [`players/${playerRole}/hand`]: handAfterPlay,
+            "game/drawPile": drawPile,
+            "game/discardPile": discard,
+            "game/phase": "place_imploding",
+            "game/nopeWindow": null,
+            "game/nopeChain": [],
+            "game/pendingAction": { type: "place_imploding", by: playerRole, bomb: { ...drawnCard, faceUp: true } },
+          };
+          logMsg = logBase + " Drew the Imploding Kitten from the bottom. Place it back face-up!";
+        } else {
+          // Bài thường
           const turnsOwed = Math.max(0, (game.attackStack || 0) - 1);
           const nextPlayer = turnsOwed > 0 ? playerRole : getNextLivingPlayer(players, playerRole);
           resolutionUpdates = {
@@ -1005,439 +1164,362 @@ export async function playCard(roomId, playerRole, cardId, extraData = {}) {
             "game/nopeWindow": null,
             "game/nopeChain": [],
             "game/pendingAction": null,
-         };
-         logMsg = logBase + " Drew from the bottom.";
-        } 
-        else {
-          const defuseIdx = handAfterPlay.findIndex(c => c.type === CARD_TYPES.DEFUSE);
-          if (defuseIdx !== -1) {
-            // Có Defuse → gỡ bom, chờ đặt lại vào bộ bài
-            const handAfterDefuse = handAfterPlay.filter((_, i) => i !== defuseIdx);
-            resolutionUpdates = {
-              [`players/${playerRole}/hand`]: handAfterDefuse,
-              "game/drawPile": drawPile,
-              "game/discardPile": [...discard, handAfterPlay[defuseIdx]],
-              "game/phase": "defuse",
-              "game/nopeWindow": null,
-              "game/nopeChain": [],
-              "game/pendingAction": { type: "defuse", by: playerRole, bomb: drawnCard },
-            };
-            logMsg = logBase + " Drew the Exploding Kitten from the bottom! Used Defuse 💣";
-          } else {
-            // Không có Defuse → nổ
-            const newPlayers = { ...players, [playerRole]: { ...players[playerRole], alive: false } };
-            const nextPlayer = getNextLivingPlayer(newPlayers, playerRole);
-            const aliveRoles = Object.keys(players).filter(r => r !== playerRole && players[r].alive !== false);
-            resolutionUpdates = {
-              [`players/${playerRole}/hand`]: [],
-              [`players/${playerRole}/alive`]: false,
-              "game/drawPile": drawPile,
-              "game/discardPile": [...discard, drawnCard],
-              "game/turn": nextPlayer,
-              "game/attackStack": 0,
-              "game/phase": "play",
-              "game/nopeWindow": null,
-              "game/nopeChain": [],
-              "game/pendingAction": null,
-            };
-            if (aliveRoles.length <= 1) {
-              resolutionUpdates["game/winner"] = aliveRoles[0] || null;
-              resolutionUpdates["status"] = "finished";
-            }
-            logMsg = `💥 ${players[playerRole].name} drew the Exploding Kitten from the bottom and exploded!`;
-          }
+          };
+          logMsg = logBase + " Drew from the bottom!";
         }
-      } else if (drawnCard.type === CARD_TYPES.IMPLODING_KITTEN && drawnCard.faceUp) {
-        // Imploding Kitten đã lật mặt ở đáy → nổ ngay, không thể Defuse
-        const newPlayers = { ...players, [playerRole]: { ...players[playerRole], alive: false } };
-        const nextPlayer = getNextLivingPlayer(newPlayers, playerRole);
-        const aliveRoles = Object.keys(players).filter(r => r !== playerRole && players[r].alive !== false);
-        resolutionUpdates = {
-          [`players/${playerRole}/hand`]: [],
-          [`players/${playerRole}/alive`]: false,
-          "game/drawPile": drawPile,
-          "game/discardPile": [...discard, drawnCard],
-          "game/turn": nextPlayer,
-          "game/attackStack": 0,
-          "game/phase": "play",
-          "game/nopeWindow": null,
-          "game/nopeChain": [],
-          "game/pendingAction": null,
-        };
-        if (aliveRoles.length <= 1) {
-          resolutionUpdates["game/winner"] = aliveRoles[0] || null;
-          resolutionUpdates["status"] = "finished";
-        }
-        logMsg = `💀 ${players[playerRole].name} drew the face-up Imploding Kitten from the bottom and imploded!`;
-      } else if (drawnCard.type === CARD_TYPES.IMPLODING_KITTEN) {
-        // Imploding Kitten còn úp mặt → phải đặt lại lên bộ bài, mặt up
-        resolutionUpdates = {
-          [`players/${playerRole}/hand`]: handAfterPlay,
-          "game/drawPile": drawPile,
-          "game/discardPile": discard,
-          "game/phase": "place_imploding",
-          "game/nopeWindow": null,
-          "game/nopeChain": [],
-          "game/pendingAction": { type: "place_imploding", by: playerRole, bomb: { ...drawnCard, faceUp: true } },
-        };
-        logMsg = logBase + " Drew the Imploding Kitten from the bottom. Place it back face-up!";
-      } else {
-        // Bài thường
-        const turnsOwed = Math.max(0, (game.attackStack || 0) - 1);
-        const nextPlayer = turnsOwed > 0 ? playerRole : getNextLivingPlayer(players, playerRole);
-        resolutionUpdates = {
-          [`players/${playerRole}/hand`]: [...handAfterPlay, drawnCard],
-          "game/drawPile": drawPile,
-          "game/discardPile": discard,
-          "game/turn": nextPlayer,
-          "game/attackStack": turnsOwed,
-          "game/phase": "play",
-          "game/nopeWindow": null,
-          "game/nopeChain": [],
-          "game/pendingAction": null,
-        };
-        logMsg = logBase + " Drew from the bottom!";
-      }
 
-      const pendingObj = {
-        type: "draw_from_bottom",
-        by: playerRole,
-        savedAttackStack: game.attackStack || 0,
-        savedTurn: game.turn,
-        nopeWindowPhase: "play",
-        resolutionUpdates,
-      };
-
-      const updatedPlayers = { ...players, [playerRole]: { ...players[playerRole], hand: handAfterPlay } };
-      const canNope = anyPlayerHasNope(updatedPlayers, playerRole);
-
-      if (canNope) {
-        await update(ref(db, `rooms/${roomId}`), {
-          [`players/${playerRole}/hand`]: handAfterPlay,
-          "game/discardPile": discard,
-          "game/phase": "nope_window",
-          "game/nopeChain": [],
-          "game/nopeWindow": { open: true, expiresAt: Date.now() + 5000, pendingType: "draw_from_bottom", isCurrentlyNoped: false },
-          "game/pendingAction": pendingObj,
-          "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
-        });
-      } else {
-        await update(ref(db, `rooms/${roomId}`), {
-          ...resolutionUpdates,
-          "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
-        });
-      }
-      break;
-    }
-
-    case CARD_TYPES.SWAP_TOP_BOTTOM: {
-      const drawPile = [...(game.drawPile || [])];
-      if (drawPile.length >= 2) {
-        // top = last element, bottom = index 0
-        const top = drawPile[drawPile.length - 1];
-        const bottom = drawPile[0];
-        drawPile[drawPile.length - 1] = bottom;
-        drawPile[0] = top;
-      }
-
-      const pendingObj = {
-        type: "swap_top_bottom",
-        by: playerRole,
-        savedAttackStack: game.attackStack || 0,
-        savedTurn: game.turn,
-        nopeWindowPhase: "play",
-      };
-
-      const updatedPlayers = { ...players, [playerRole]: { ...players[playerRole], hand: newHand } };
-      const canNope = anyPlayerHasNope(updatedPlayers, playerRole);
-
-      if (canNope) {
-        await update(ref(db, `rooms/${roomId}`), {
-          [`players/${playerRole}/hand`]: newHand,
-          "game/discardPile": discard,
-          "game/drawPile": drawPile,
-          "game/phase": "nope_window",
-          "game/nopeChain": [],
-          "game/nopeWindow": { open: true, expiresAt: Date.now() + 5000, pendingType: "swap_top_bottom", isCurrentlyNoped: false },
-          "game/pendingAction": pendingObj,
-          "game/log": [logBase, ...(game.log || [])].slice(0, 20),
-        });
-      } else {
-        await update(ref(db, `rooms/${roomId}`), {
-          [`players/${playerRole}/hand`]: newHand,
-          "game/discardPile": discard,
-          "game/drawPile": drawPile,
-          ...buildResolutionUpdates(pendingObj, game),
-          "game/log": [logBase, ...(game.log || [])].slice(0, 20),
-        });
-      }
-      break;
-    }
-
-    case CARD_TYPES.CATOMIC_BOMB: {
-      // Remove all Exploding Kittens (not Imploding), shuffle, put bombs on top, end turn
-      const drawPile = [...(game.drawPile || [])];
-      const bombs = drawPile.filter(
-        c =>
-          c.type === CARD_TYPES.EXPLODING_KITTEN ||
-          c.type === CARD_TYPES.IMPLODING_KITTEN
-      );
-
-      const withoutBombs = shuffle(
-        drawPile.filter(
-          c =>
-            c.type !== CARD_TYPES.EXPLODING_KITTEN &&
-            c.type !== CARD_TYPES.IMPLODING_KITTEN
-        )
-      );
-
-      // Put all bomb cards back on top
-      const newDrawPile = [...withoutBombs, ...bombs];
-
-      const nextPlayer = getNextLivingPlayer(players, playerRole);
-      const logMsg = logBase + ` Removed ${bombs.length} bomb(s), shuffled, returned on top. Turn ends.`;
-
-      await update(ref(db, `rooms/${roomId}`), {
-        [`players/${playerRole}/hand`]: newHand,
-        "game/discardPile": discard,
-        "game/drawPile": newDrawPile,
-        "game/turn": nextPlayer,
-        "game/attackStack": 0,
-        "game/phase": "play",
-        "game/nopeWindow": null,
-        "game/pendingAction": null,
-        "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
-      });
-      break;
-    }
-
-    case CARD_TYPES.MARK: {
-      // Step 1: tiêu thụ lá Mark, mở màn hình chọn mục tiêu.
-      await update(ref(db, `rooms/${roomId}`), {
-        [`players/${playerRole}/hand`]: newHand,
-        "game/discardPile": discard,
-        "game/phase": "mark_choose_target",
-        "game/nopeChain": [],
-        "game/nopeWindow": null,
-        "game/pendingAction": {
-          type: "mark",
+        const pendingObj = {
+          type: "draw_from_bottom",
           by: playerRole,
           savedAttackStack: game.attackStack || 0,
           savedTurn: game.turn,
           nopeWindowPhase: "play",
-        },
-        "game/log": [logBase, ...(game.log || [])].slice(0, 20),
-      });
-      break;
-    }
+          resolutionUpdates,
+        };
 
-    default:
-      return;
-  }
+        const updatedPlayers = { ...players, [playerRole]: { ...players[playerRole], hand: handAfterPlay } };
+        const canNope = anyPlayerHasNope(updatedPlayers, playerRole);
+
+        if (canNope) {
+          commit({
+            [`players/${playerRole}/hand`]: handAfterPlay,
+            "game/discardPile": discard,
+            "game/phase": "nope_window",
+            "game/nopeChain": [],
+            "game/nopeWindow": { open: true, expiresAt: Date.now() + 5000, pendingType: "draw_from_bottom", isCurrentlyNoped: false },
+            "game/pendingAction": pendingObj,
+            "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
+          });
+        } else {
+          commit({
+            ...resolutionUpdates,
+            "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
+          });
+        }
+        break;
+      }
+
+      case CARD_TYPES.SWAP_TOP_BOTTOM: {
+        const drawPile = [...(game.drawPile || [])];
+        if (drawPile.length >= 2) {
+          // top = last element, bottom = index 0
+          const top = drawPile[drawPile.length - 1];
+          const bottom = drawPile[0];
+          drawPile[drawPile.length - 1] = bottom;
+          drawPile[0] = top;
+        }
+
+        const pendingObj = {
+          type: "swap_top_bottom",
+          by: playerRole,
+          savedAttackStack: game.attackStack || 0,
+          savedTurn: game.turn,
+          nopeWindowPhase: "play",
+        };
+
+        const updatedPlayers = { ...players, [playerRole]: { ...players[playerRole], hand: newHand } };
+        const canNope = anyPlayerHasNope(updatedPlayers, playerRole);
+
+        if (canNope) {
+          commit({
+            [`players/${playerRole}/hand`]: newHand,
+            "game/discardPile": discard,
+            "game/phase": "nope_window",
+            "game/nopeChain": [],
+            "game/nopeWindow": { open: true, expiresAt: Date.now() + 5000, pendingType: "swap_top_bottom", isCurrentlyNoped: false },
+            "game/pendingAction": pendingObj,
+            "game/log": [logBase, ...(game.log || [])].slice(0, 20),
+          });
+        } else {
+          commit({
+            [`players/${playerRole}/hand`]: newHand,
+            "game/discardPile": discard,
+            "game/drawPile": drawPile,
+            ...buildResolutionUpdates(pendingObj, game),
+            "game/log": [logBase, ...(game.log || [])].slice(0, 20),
+          });
+        }
+        break;
+      }
+
+      case CARD_TYPES.CATOMIC_BOMB: {
+        // Remove all Exploding Kittens (not Imploding), shuffle, put bombs on top, end turn
+        const drawPile = [...(game.drawPile || [])];
+        const bombs = drawPile.filter(
+          c =>
+            c.type === CARD_TYPES.EXPLODING_KITTEN ||
+            c.type === CARD_TYPES.IMPLODING_KITTEN
+        );
+
+        const withoutBombs = shuffle(
+          drawPile.filter(
+            c =>
+              c.type !== CARD_TYPES.EXPLODING_KITTEN &&
+              c.type !== CARD_TYPES.IMPLODING_KITTEN
+          )
+        );
+
+        // Put all bomb cards back on top
+        const newDrawPile = [...withoutBombs, ...bombs];
+
+        const nextPlayer = getNextLivingPlayer(players, playerRole);
+        const logMsg = logBase + ` Removed ${bombs.length} bomb(s), shuffled, returned on top. Turn ends.`;
+
+        commit({
+          [`players/${playerRole}/hand`]: newHand,
+          "game/discardPile": discard,
+          "game/drawPile": newDrawPile,
+          "game/turn": nextPlayer,
+          "game/attackStack": 0,
+          "game/phase": "play",
+          "game/nopeWindow": null,
+          "game/pendingAction": null,
+          "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
+        });
+        break;
+      }
+
+      case CARD_TYPES.MARK: {
+        // Step 1: tiêu thụ lá Mark, mở màn hình chọn mục tiêu.
+        commit({
+          [`players/${playerRole}/hand`]: newHand,
+          "game/discardPile": discard,
+          "game/phase": "mark_choose_target",
+          "game/nopeChain": [],
+          "game/nopeWindow": null,
+          "game/pendingAction": {
+            type: "mark",
+            by: playerRole,
+            savedAttackStack: game.attackStack || 0,
+            savedTurn: game.turn,
+            nopeWindowPhase: "play",
+          },
+          "game/log": [logBase, ...(game.log || [])].slice(0, 20),
+        });
+        break;
+      }
+
+      default:
+        return;
+    }
+  });
 }
 
 // Step 2 of Mark: mục tiêu chọn xong → lưu thông tin lá sẽ đánh dấu và mở nope window.
 // Lá bài của đối thủ CHỈ được lật ngửa khi action resolve (hết nope window), không lật trước.
 export async function performMark(roomId, byRole, targetRole) {
-  const snap = await get(ref(db, `rooms/${roomId}`));
-  const room = snap.val();
-  const { game, players } = room;
-  const pending = game.pendingAction;
+  return roomTx(roomId, (room, commit) => {
+    const { game, players } = room;
+    const pending = game.pendingAction;
 
-  if (!pending || pending.type !== "mark" || pending.by !== byRole) return;
-  if (game.phase !== "mark_choose_target") return;
-  if (!players[targetRole] || players[targetRole].alive === false) return;
+    if (!pending || pending.type !== "mark" || pending.by !== byRole) return;
+    if (game.phase !== "mark_choose_target") return;
+    if (targetRole === byRole || !players[targetRole] || players[targetRole].alive === false) return;
 
-  const targetHand = [...(players[targetRole].hand || [])];
-  if (targetHand.length === 0) return;
+    const targetHand = [...(players[targetRole].hand || [])];
+    if (targetHand.length === 0) {
+      // Mục tiêu hết bài → Mark không có tác dụng, quay lại lượt (trước đây kẹt game)
+      commit({
+        ...buildResolutionUpdates({ type: "mark" }, game, players),
+        "game/log": [`${players[byRole].name} tried to Mark ${players[targetRole].name}, but they have no cards.`, ...(game.log || [])].slice(0, 20),
+      });
+      return;
+    }
 
-  const markedIdx = Math.floor(Math.random() * targetHand.length);
-  const markedCardId = targetHand[markedIdx].id;
+    const markedIdx = Math.floor(Math.random() * targetHand.length);
+    const markedCardId = targetHand[markedIdx].id;
 
-  const pendingObj = {
-    type: "mark",
-    by: byRole,
-    target: targetRole,
-    markedIdx,
-    markedCardId,
-    markedCardType: targetHand[markedIdx].type,
-    savedAttackStack: game.attackStack || 0,
-    savedTurn: game.turn,
-    nopeWindowPhase: "play",
-  };
-
-  const logMsg = `${players[byRole].name} Marked a card from ${players[targetRole].name}! 🔖`;
-  const canNope = anyPlayerHasNope(players, byRole);
-
-  const updates = {
-    "game/pendingAction": pendingObj,
-    "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
-  };
-
-  if (canNope) {
-    updates["game/phase"] = "nope_window";
-    updates["game/nopeChain"] = [];
-    updates["game/nopeWindow"] = {
-      open: true,
-      expiresAt: Date.now() + 5000,
-      pendingType: "mark",
-      isCurrentlyNoped: false,
+    const pendingObj = {
+      type: "mark",
+      by: byRole,
+      target: targetRole,
+      markedIdx,
+      markedCardId,
+      markedCardType: targetHand[markedIdx].type,
+      savedAttackStack: game.attackStack || 0,
+      savedTurn: game.turn,
+      nopeWindowPhase: "play",
     };
-  } else {
-    Object.assign(updates, buildResolutionUpdates(pendingObj, game, players));
-  }
 
-  await update(ref(db, `rooms/${roomId}`), updates);
+    const logMsg = `${players[byRole].name} Marked a card from ${players[targetRole].name}! 🔖`;
+    const canNope = anyPlayerHasNope(players, byRole);
+
+    const updates = {
+      "game/pendingAction": pendingObj,
+      "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
+    };
+
+    if (canNope) {
+      updates["game/phase"] = "nope_window";
+      updates["game/nopeChain"] = [];
+      updates["game/nopeWindow"] = {
+        open: true,
+        expiresAt: Date.now() + 5000,
+        pendingType: "mark",
+        isCurrentlyNoped: false,
+      };
+    } else {
+      Object.assign(updates, buildResolutionUpdates(pendingObj, game, players));
+    }
+
+    commit(updates);
+  });
 }
 
 // Called when nope window expires (client-side timer calls this)
 export async function resolveNopeWindow(roomId) {
-  const snap = await get(ref(db, `rooms/${roomId}`));
-  const room = snap.val();
-  const { game } = room;
-  const pending = game?.pendingAction;
-  const nopeWindow = game?.nopeWindow;
+  return roomTx(roomId, (room, commit) => {
+    const { game } = room;
+    const pending = game?.pendingAction;
+    const nopeWindow = game?.nopeWindow;
 
-  if (!nopeWindow?.open || !pending) return;
+    if (!nopeWindow?.open || !pending) return;
 
-  const nopeCount = (game.nopeChain || []).length;
-  const isNoped = nopeCount % 2 === 1;
+    const nopeCount = (game.nopeChain || []).length;
+    const isNoped = nopeCount % 2 === 1;
 
-  if (isNoped) {
-    // Action was noped — restore state before the card was played
-    await update(ref(db, `rooms/${roomId}`), {
-      ...buildNopedRestoreUpdates(pending, game, room.players),
-      "game/log": ["🚫 Action was Noped!", ...(game.log || [])].slice(0, 20),
-    });
-    return;
-  }
+    if (isNoped) {
+      // Action was noped — restore state before the card was played
+      commit({
+        ...buildNopedRestoreUpdates(pending, game, room.players),
+        "game/log": ["🚫 Action was Noped!", ...(game.log || [])].slice(0, 20),
+      });
+      return;
+    }
 
-  // Not noped — resolve the action
-  await update(ref(db, `rooms/${roomId}`), buildResolutionUpdates(pending, game, room.players));
+    // Not noped — resolve the action
+    commit(buildResolutionUpdates(pending, game, room.players));
+  });
 }
 
 export async function drawCard(roomId, playerRole) {
-  const snap = await get(ref(db, `rooms/${roomId}`));
-  const room = snap.val();
-  const { game, players } = room;
-  if (!game || game.turn !== playerRole) return;
+  return roomTx(roomId, (room, commit) => {
+    const { game, players } = room;
+    // Trước đây chỉ kiểm tra lượt → rút được cả lúc đang Nope / gỡ bom / chờ Favor
+    if (!canActNow(game, players, playerRole)) return;
 
-  const drawPile = [...(game.drawPile || [])];
-  if (drawPile.length === 0) return;
+    const drawPile = [...(game.drawPile || [])];
+    if (drawPile.length === 0) return;
 
-  const drawnCard = drawPile.pop();
-  const hand = [...(players[playerRole].hand || [])];
-  const attackStack = game.attackStack || 0;
+    const drawnCard = drawPile.pop();
+    const hand = [...(players[playerRole].hand || [])];
+    const attackStack = game.attackStack || 0;
 
-  // ── Exploding Kitten ──
-  if (drawnCard.type === CARD_TYPES.EXPLODING_KITTEN) {
-    if (hasStreakingKitten(hand) && !hasHiddenExplodingKitten(hand)) {
-        const newHand = [...hand, drawnCard];
-        const newAttackStack = Math.max(0, attackStack - 1);
-        const nextPlayer = newAttackStack > 0 ? playerRole : getNextLivingPlayer(players, playerRole);
-        await update(ref(db, `rooms/${roomId}`), {
+    // ── Exploding Kitten ──
+    if (drawnCard.type === CARD_TYPES.EXPLODING_KITTEN) {
+      if (hasStreakingKitten(hand) && !hasHiddenExplodingKitten(hand)) {
+          const newHand = [...hand, drawnCard];
+          const newAttackStack = Math.max(0, attackStack - 1);
+          const nextPlayer = newAttackStack > 0 ? playerRole : getNextLivingPlayer(players, playerRole);
+          commit({
+            [`players/${playerRole}/hand`]: newHand,
+            "game/drawPile": drawPile,
+          "game/turn": nextPlayer,
+          "game/attackStack": newAttackStack,
+          "game/phase": "play",
+          "game/nopeWindow": null,
+            "game/log": [`${players[playerRole].name} drew a card.`, ...(game.log || [])].slice(0, 20),
+          });
+          return;
+        }
+
+      const defuseIdx = hand.findIndex(c => c.type === CARD_TYPES.DEFUSE);
+      if (defuseIdx !== -1) {
+        const newHand = hand.filter((_, i) => i !== defuseIdx);
+        const discard = [...(game.discardPile || []), hand[defuseIdx]];
+        commit({
           [`players/${playerRole}/hand`]: newHand,
           "game/drawPile": drawPile,
-        "game/turn": nextPlayer,
-        "game/attackStack": newAttackStack,
-        "game/phase": "play",
-        "game/nopeWindow": null,
-          "game/log": [`${players[playerRole].name} drew a card.`, ...(game.log || [])].slice(0, 20),
+          "game/discardPile": discard,
+          "game/phase": "defuse",
+          "game/nopeWindow": null,
+          "game/pendingAction": { type: "defuse", by: playerRole, bomb: drawnCard },
+          "game/log": [`${players[playerRole].name} drew the Exploding Kitten! Used Defuse 💣`, ...(game.log || [])].slice(0, 20),
         });
-        return;
+      } else {
+        const newPlayers = { ...players, [playerRole]: { ...players[playerRole], alive: false } };
+        const nextPlayer = getNextLivingPlayer(newPlayers, playerRole);
+        const aliveRoles = Object.keys(players).filter(r => r !== playerRole && players[r].alive !== false);
+        const updates = {
+          [`players/${playerRole}/alive`]: false,
+          [`players/${playerRole}/hand`]: [],
+          "game/drawPile": drawPile,
+          "game/discardPile": [...(game.discardPile || []), drawnCard],
+          "game/turn": nextPlayer,
+          "game/attackStack": 0,
+          "game/phase": "play",
+          "game/nopeWindow": null,
+          "game/log": [`💥 ${players[playerRole].name} exploded! No defuse!`, ...(game.log || [])].slice(0, 20),
+        };
+        if (aliveRoles.length <= 1) {
+          updates["game/winner"] = aliveRoles[0] || null;
+          updates["status"] = "finished";
+        }
+        commit(updates);
       }
-
-    const defuseIdx = hand.findIndex(c => c.type === CARD_TYPES.DEFUSE);
-    if (defuseIdx !== -1) {
-      const newHand = hand.filter((_, i) => i !== defuseIdx);
-      const discard = [...(game.discardPile || []), hand[defuseIdx]];
-      await update(ref(db, `rooms/${roomId}`), {
-        [`players/${playerRole}/hand`]: newHand,
-        "game/drawPile": drawPile,
-        "game/discardPile": discard,
-        "game/phase": "defuse",
-        "game/nopeWindow": null,
-        "game/pendingAction": { type: "defuse", by: playerRole, bomb: drawnCard },
-        "game/log": [`${players[playerRole].name} drew the Exploding Kitten! Used Defuse 💣`, ...(game.log || [])].slice(0, 20),
-      });
-    } else {
-      const newPlayers = { ...players, [playerRole]: { ...players[playerRole], alive: false } };
-      const nextPlayer = getNextLivingPlayer(newPlayers, playerRole);
-      const aliveRoles = Object.keys(players).filter(r => r !== playerRole && players[r].alive !== false);
-      const updates = {
-        [`players/${playerRole}/alive`]: false,
-        [`players/${playerRole}/hand`]: [],
-        "game/drawPile": drawPile,
-        "game/discardPile": [...(game.discardPile || []), drawnCard],
-        "game/turn": nextPlayer,
-        "game/attackStack": 0,
-        "game/phase": "play",
-        "game/nopeWindow": null,
-        "game/log": [`💥 ${players[playerRole].name} exploded! No defuse!`, ...(game.log || [])].slice(0, 20),
-      };
-      if (aliveRoles.length <= 1) {
-        updates["game/winner"] = aliveRoles[0] || null;
-        updates["status"] = "finished";
-      }
-      await update(ref(db, `rooms/${roomId}`), updates);
+      return;
     }
-    return;
-  }
 
-  // ── Imploding Kitten ──
-  if (drawnCard.type === CARD_TYPES.IMPLODING_KITTEN) {
-    if (drawnCard.faceUp) {
-      const newPlayers = { ...players, [playerRole]: { ...players[playerRole], alive: false } };
-      const nextPlayer = getNextLivingPlayer(newPlayers, playerRole);
-      const aliveRoles = Object.keys(players).filter(r => r !== playerRole && players[r].alive !== false);
-      const updates = {
-        [`players/${playerRole}/alive`]: false,
-        [`players/${playerRole}/hand`]: [],
-        "game/drawPile": drawPile,
-        "game/discardPile": [...(game.discardPile || []), drawnCard],
-        "game/turn": nextPlayer,
-        "game/attackStack": 0,
-        "game/phase": "play",
-        "game/nopeWindow": null,
-        "game/log": [`💀 ${players[playerRole].name} drew the face-up Imploding Kitten and imploded!`, ...(game.log || [])].slice(0, 20),
-      };
-      if (aliveRoles.length <= 1) {
-        updates["game/winner"] = aliveRoles[0] || null;
-        updates["status"] = "finished";
+    // ── Imploding Kitten ──
+    if (drawnCard.type === CARD_TYPES.IMPLODING_KITTEN) {
+      if (drawnCard.faceUp) {
+        const newPlayers = { ...players, [playerRole]: { ...players[playerRole], alive: false } };
+        const nextPlayer = getNextLivingPlayer(newPlayers, playerRole);
+        const aliveRoles = Object.keys(players).filter(r => r !== playerRole && players[r].alive !== false);
+        const updates = {
+          [`players/${playerRole}/alive`]: false,
+          [`players/${playerRole}/hand`]: [],
+          "game/drawPile": drawPile,
+          "game/discardPile": [...(game.discardPile || []), drawnCard],
+          "game/turn": nextPlayer,
+          "game/attackStack": 0,
+          "game/phase": "play",
+          "game/nopeWindow": null,
+          "game/log": [`💀 ${players[playerRole].name} drew the face-up Imploding Kitten and imploded!`, ...(game.log || [])].slice(0, 20),
+        };
+        if (aliveRoles.length <= 1) {
+          updates["game/winner"] = aliveRoles[0] || null;
+          updates["status"] = "finished";
+        }
+        commit(updates);
+      } else {
+        commit({
+          "game/drawPile": drawPile,
+          "game/phase": "place_imploding",
+          "game/pendingAction": { type: "place_imploding", by: playerRole, bomb: { ...drawnCard, faceUp: true } },
+          "game/log": [`${players[playerRole].name} drew the Imploding Kitten. Place it back face-up!`, ...(game.log || [])].slice(0, 20),
+        });
       }
-      await update(ref(db, `rooms/${roomId}`), updates);
-    } else {
-      await update(ref(db, `rooms/${roomId}`), {
-        "game/drawPile": drawPile,
-        "game/phase": "place_imploding",
-        "game/pendingAction": { type: "place_imploding", by: playerRole, bomb: { ...drawnCard, faceUp: true } },
-        "game/log": [`${players[playerRole].name} drew the Imploding Kitten. Place it back face-up!`, ...(game.log || [])].slice(0, 20),
-      });
+      return;
     }
-    return;
-  }
 
-  // ── Normal card ──
-  const newHand = [...hand, drawnCard];
-  const newAttackStack = Math.max(0, attackStack - 1);
-  const nextPlayer = newAttackStack > 0 ? playerRole : getNextLivingPlayer(players, playerRole);
-  await update(ref(db, `rooms/${roomId}`), {
-    [`players/${playerRole}/hand`]: newHand,
-    "game/drawPile": drawPile,
-    "game/turn": nextPlayer,
-    "game/attackStack": newAttackStack,
-    "game/phase": "play",
-    "game/nopeWindow": null,
-    "game/log": [`${players[playerRole].name} drew a card.`, ...(game.log || [])].slice(0, 20),
+    // ── Normal card ──
+    const newHand = [...hand, drawnCard];
+    const newAttackStack = Math.max(0, attackStack - 1);
+    const nextPlayer = newAttackStack > 0 ? playerRole : getNextLivingPlayer(players, playerRole);
+    commit({
+      [`players/${playerRole}/hand`]: newHand,
+      "game/drawPile": drawPile,
+      "game/turn": nextPlayer,
+      "game/attackStack": newAttackStack,
+      "game/phase": "play",
+      "game/nopeWindow": null,
+      "game/log": [`${players[playerRole].name} drew a card.`, ...(game.log || [])].slice(0, 20),
+    });
   });
 }
 
 export async function placeBombAfterDefuse(roomId, playerRole, position) {
-  const snap = await get(ref(db, `rooms/${roomId}`));
-  const room = snap.val();
+  return roomTx(roomId, (room, commit) => placeBombAfterDefuseTx(room, commit, playerRole, position));
+}
+
+function placeBombAfterDefuseTx(room, commit, playerRole, position) {
   const { game, players } = room;
+  const pending = game?.pendingAction;
+  // Chỉ người đang gỡ bom, đúng phase. (Bấm 2 lần trước đây có thể nhân đôi quả bom.)
+  if (game?.phase !== "defuse" || pending?.type !== "defuse" || pending.by !== playerRole) return;
   const drawPile = [...(game.drawPile || [])];
-  const bomb = game.pendingAction?.bomb;
+  const bomb = pending.bomb;
   if (!bomb) return;
 
   // The deck is drawn from the END of the array (drawPile.pop()), so the
@@ -1449,12 +1531,15 @@ export async function placeBombAfterDefuse(roomId, playerRole, position) {
   drawPile.splice(insertIdx, 0, bomb);
 
   const attackStack = game.attackStack || 0;
-  const newAttackStack = Math.max(0, attackStack - 1);
-  const nextPlayer =
-    newAttackStack > 0 ? playerRole : getNextLivingPlayer(players, playerRole);
+  // Bom nhận qua Favor / trộm bài → KHÔNG phải do rút bài, nên không kết thúc
+  // lượt: trả lượt lại cho người đang đi (trước đây họ bị mất lượt oan).
+  const newAttackStack = pending.keepTurn ? attackStack : Math.max(0, attackStack - 1);
+  const nextPlayer = pending.keepTurn
+    ? (pending.returnTurn || game.turn)
+    : (newAttackStack > 0 ? playerRole : getNextLivingPlayer(players, playerRole));
   const logMsg = `${players[playerRole].name} placed the bomb back. 😅`;
 
-  await update(ref(db, `rooms/${roomId}`), {
+  commit({
     "game/drawPile": drawPile,
     "game/turn": nextPlayer,
     "game/attackStack": newAttackStack,
@@ -1466,12 +1551,16 @@ export async function placeBombAfterDefuse(roomId, playerRole, position) {
 }
 
 export async function placeImplodingKitten(roomId, playerRole, position) {
-  const snap = await get(ref(db, `rooms/${roomId}`));
-  const room = snap.val();
+  return roomTx(roomId, (room, commit) => placeImplodingKittenTx(room, commit, playerRole, position));
+}
+
+function placeImplodingKittenTx(room, commit, playerRole, position) {
   const { game, players } = room;
+  const pending = game?.pendingAction;
+  if (game?.phase !== "place_imploding" || pending?.type !== "place_imploding" || pending.by !== playerRole) return;
+  if (!pending.bomb) return;
   const drawPile = [...(game.drawPile || [])];
-  const card = { ...game.pendingAction?.bomb, faceUp: true };
-  if (!card) return;
+  const card = { ...pending.bomb, faceUp: true };
 
   const fromTop = Math.max(0, Math.min(position, drawPile.length));
   const insertIdx = drawPile.length - fromTop;
@@ -1481,7 +1570,7 @@ export async function placeImplodingKitten(roomId, playerRole, position) {
   const newAttackStack = Math.max(0, attackStack - 1);
   const nextPlayer = newAttackStack > 0 ? playerRole : getNextLivingPlayer(players, playerRole);
 
-  await update(ref(db, `rooms/${roomId}`), {
+  commit({
     "game/drawPile": drawPile,
     "game/turn": nextPlayer,
     "game/attackStack": newAttackStack,
@@ -1493,11 +1582,15 @@ export async function placeImplodingKitten(roomId, playerRole, position) {
 
 // Target gives a specific card they choose to the favor requester
 export async function giveFavorCard(roomId, giverRole, cardId) {
-  const snap = await get(ref(db, `rooms/${roomId}`));
-  const room = snap.val();
+  return roomTx(roomId, (room, commit) => giveFavorCardTx(room, commit, giverRole, cardId));
+}
+
+function giveFavorCardTx(room, commit, giverRole, cardId) {
   const { game, players } = room;
-  const pending = game.pendingAction;
+  const pending = game?.pendingAction;
   if (!pending || pending.type !== "favor") return;
+  // Chỉ người bị Favor, đúng phase, sau khi cửa sổ Nope đã đóng
+  if (game.phase !== "favor_give" || pending.target !== giverRole || nopeOpen(game)) return;
 
   const giverHand = [...(players[giverRole].hand || [])];
   const cardIdx = giverHand.findIndex(c => c.id === cardId);
@@ -1514,12 +1607,12 @@ export async function giveFavorCard(roomId, giverRole, cardId) {
 
     if (receiverDefuseIdx !== -1) {
       const receiverHandAfterDefuse = receiverHand.filter((_, i) => i !== receiverDefuseIdx);
-      await update(ref(db, `rooms/${roomId}`), {
+      commit({
         [`players/${giverRole}/hand`]: newGiverHand,
         [`players/${receiverRole}/hand`]: receiverHandAfterDefuse,
         "game/discardPile": [...(game.discardPile || []), receiverHand[receiverDefuseIdx]],
         "game/phase": "defuse",
-        "game/pendingAction": { type: "defuse", by: receiverRole, bomb: card },
+        "game/pendingAction": { type: "defuse", by: receiverRole, bomb: card, keepTurn: true, returnTurn: receiverRole },
         "game/nopeWindow": null,
         "game/turn": receiverRole,
         "game/attackStack": game.attackStack || 0,
@@ -1545,7 +1638,7 @@ export async function giveFavorCard(roomId, giverRole, cardId) {
         updates["game/winner"] = aliveRoles[0] || null;
         updates["status"] = "finished";
       }
-      await update(ref(db, `rooms/${roomId}`), updates);
+      commit(updates);
     }
     return;
   }
@@ -1561,20 +1654,20 @@ export async function giveFavorCard(roomId, giverRole, cardId) {
 
     if (giverDefuseIdx !== -1) {
       const finalGiverHand = handWithoutBomb.filter((_, i) => i !== giverDefuseIdx);
-      await update(ref(db, `rooms/${roomId}`), {
+      commit({
         [`players/${giverRole}/hand`]: finalGiverHand,
         [`players/${receiverRole}/hand`]: receiverHand,
         "game/discardPile": [...(game.discardPile || []), handWithoutBomb[giverDefuseIdx]],
         "game/phase": "defuse",
-        "game/pendingAction": { type: "defuse", by: giverRole, bomb: hiddenBomb },
+        "game/pendingAction": { type: "defuse", by: giverRole, bomb: hiddenBomb, keepTurn: true, returnTurn: receiverRole },
         "game/nopeWindow": null,
         "game/turn": receiverRole,
         "game/attackStack": game.attackStack || 0,
         "game/log": [`💣 ${logBase2} Used Defuse.`, ...(game.log || [])].slice(0, 20),
       });
     } else {
-      const newPlayers = { ...players, [giverRole]: { ...players[giverRole], alive: false } };
-      const nextPlayer = getNextLivingPlayer(newPlayers, giverRole);
+      // Người CHO nổ — nhưng đang là lượt của người NHẬN, nên lượt giữ nguyên
+      // (trước đây lượt bị nhảy sang người sau người cho, attack stack bị xoá).
       const aliveRoles = Object.keys(players).filter(r => r !== giverRole && players[r].alive !== false);
       const updates = {
         [`players/${giverRole}/hand`]: [],
@@ -1584,15 +1677,15 @@ export async function giveFavorCard(roomId, giverRole, cardId) {
         "game/phase": "play",
         "game/pendingAction": null,
         "game/nopeWindow": null,
-        "game/turn": nextPlayer,
-        "game/attackStack": 0,
+        "game/turn": receiverRole,
+        "game/attackStack": game.attackStack || 0,
         "game/log": [`💥 ${logBase2} ${players[giverRole].name} exploded!`, ...(game.log || [])].slice(0, 20),
       };
       if (aliveRoles.length <= 1) {
         updates["game/winner"] = aliveRoles[0] || null;
         updates["status"] = "finished";
       }
-      await update(ref(db, `rooms/${roomId}`), updates);
+      commit(updates);
     }
     return;
   }
@@ -1601,7 +1694,7 @@ export async function giveFavorCard(roomId, giverRole, cardId) {
   const receiverHand = [...(players[receiverRole].hand || []), { ...card, marked: false }];
   const logMsg = `${players[giverRole].name} gave ${CARD_META[card.type]?.label ?? card.type} to ${players[receiverRole].name}.`;
 
-  await update(ref(db, `rooms/${roomId}`), {
+  commit({
     [`players/${giverRole}/hand`]: newGiverHand,
     [`players/${receiverRole}/hand`]: receiverHand,
     "game/phase": "play",
@@ -1614,140 +1707,137 @@ export async function giveFavorCard(roomId, giverRole, cardId) {
 }
 
 export async function tradeFiveCatsForDefuse(roomId, playerRole, cardIds) {
-  const snap = await get(ref(db, `rooms/${roomId}`));
-  const room = snap.val();
-  const { game, players } = room;
-  if (!game || game.turn !== playerRole || game.phase !== "play") return;
+  return roomTx(roomId, (room, commit) => {
+    const { game, players } = room;
+    if (!canActNow(game, players, playerRole)) return;
 
-  const hand = [...(players[playerRole].hand || [])];
-  if (cardIds.length !== 5) return;
+    const hand = [...(players[playerRole].hand || [])];
+    if (!Array.isArray(cardIds) || cardIds.length !== 5) return;
 
-  const cardsToDiscard = [];
-  const seenTypes = new Set();
-  for (const id of cardIds) {
-    const c = hand.find(h => h.id === id);
-    if (!c || !CAT_CARD_TYPES.has(c.type)) return;
-    if (seenTypes.has(c.type)) return; // 5 lá mèo phải khác loại nhau
-    seenTypes.add(c.type);
-    cardsToDiscard.push(c);
-  }
+    const cardsToDiscard = [];
+    const seenTypes = new Set();
+    for (const id of cardIds) {
+      const c = hand.find(h => h.id === id);
+      if (!c || !CAT_CARD_TYPES.has(c.type)) return;
+      if (seenTypes.has(c.type)) return; // 5 lá mèo phải khác loại nhau
+      seenTypes.add(c.type);
+      cardsToDiscard.push(c);
+    }
 
-  const newHand = hand.filter(c => !cardIds.includes(c.id));
-  const discard = [...(game.discardPile || []), ...cardsToDiscard.map(c => ({ ...c, marked: false }))];
-  const drawPile = [...(game.drawPile || [])];
-  const defuseIdx = drawPile.findIndex(c => c.type === CARD_TYPES.DEFUSE);
+    const newHand = hand.filter(c => !cardIds.includes(c.id));
+    const discard = [...(game.discardPile || []), ...cardsToDiscard.map(c => ({ ...c, marked: false }))];
+    const drawPile = [...(game.drawPile || [])];
+    const defuseIdx = drawPile.findIndex(c => c.type === CARD_TYPES.DEFUSE);
 
-  let defuseCard = null;
-  let drawPileAfterRemoval = drawPile;
-  let logMsg;
-  if (defuseIdx !== -1) {
-    drawPileAfterRemoval = [...drawPile];
-    [defuseCard] = drawPileAfterRemoval.splice(defuseIdx, 1);
-    logMsg = `${players[playerRole].name} Trade 5 cats different for defuse`;
-  } else {
-    logMsg = `${players[playerRole].name} No defuse in the deck`;
-  }
+    let defuseCard = null;
+    let drawPileAfterRemoval = drawPile;
+    let logMsg;
+    if (defuseIdx !== -1) {
+      drawPileAfterRemoval = [...drawPile];
+      [defuseCard] = drawPileAfterRemoval.splice(defuseIdx, 1);
+      logMsg = `${players[playerRole].name} Trade 5 cats different for defuse`;
+    } else {
+      logMsg = `${players[playerRole].name} No defuse in the deck`;
+    }
 
-  const pendingObj = {
-    type: "trade_cats",
-    by: playerRole,
-    handAfterDiscard: newHand,
-    defuseCard,
-    drawPileAfterRemoval,
-    savedAttackStack: game.attackStack || 0,
-    savedTurn: game.turn,
-    nopeWindowPhase: "play",
-  };
+    const pendingObj = {
+      type: "trade_cats",
+      by: playerRole,
+      handAfterDiscard: newHand,
+      defuseCard,
+      drawPileAfterRemoval,
+      savedAttackStack: game.attackStack || 0,
+      savedTurn: game.turn,
+      nopeWindowPhase: "play",
+    };
 
-  const updatedPlayers = { ...players, [playerRole]: { ...players[playerRole], hand: newHand } };
-  const canNope = anyPlayerHasNope(updatedPlayers, playerRole);
+    const updatedPlayers = { ...players, [playerRole]: { ...players[playerRole], hand: newHand } };
+    const canNope = anyPlayerHasNope(updatedPlayers, playerRole);
 
-  if (canNope) {
-    await update(ref(db, `rooms/${roomId}`), {
-      [`players/${playerRole}/hand`]: newHand,
-      "game/discardPile": discard,
-      "game/phase": "nope_window",
-      "game/nopeChain": [],
-      "game/nopeWindow": {
-        open: true,
-        expiresAt: Date.now() + 5000,
-        pendingType: "trade_cats",
-        isCurrentlyNoped: false,
-      },
-      "game/pendingAction": pendingObj,
-      "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
-    });
-  } else {
-    await update(ref(db, `rooms/${roomId}`), {
-      [`players/${playerRole}/hand`]: newHand,
-      "game/discardPile": discard,
-      ...buildResolutionUpdates(pendingObj, game),
-      "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
-    });
-  }
+    if (canNope) {
+      commit({
+        [`players/${playerRole}/hand`]: newHand,
+        "game/discardPile": discard,
+        "game/phase": "nope_window",
+        "game/nopeChain": [],
+        "game/nopeWindow": {
+          open: true,
+          expiresAt: Date.now() + 5000,
+          pendingType: "trade_cats",
+          isCurrentlyNoped: false,
+        },
+        "game/pendingAction": pendingObj,
+        "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
+      });
+    } else {
+      commit({
+        [`players/${playerRole}/hand`]: newHand,
+        "game/discardPile": discard,
+        ...buildResolutionUpdates(pendingObj, game),
+        "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
+      });
+    }
+  });
 }
 
-// Pair steal: thief chose a target AND a specific (face-down) card position to steal.
-// cardIndex is the position the thief picked while the card was still face-down.
-// Falls back to random only if no valid index is provided (backwards compatible).
-export async function stealPairCard(roomId, thiefRole, targetRole, cardIndex = null) {
-  const snap = await get(ref(db, `rooms/${roomId}`));
-  const room = snap.val();
-  const { game, players } = room;
+// ─── Trộm bài (Pair / Triple) ────────────────────────────────────────────────
+function explodeUpdates(players, role) {
+  const aliveRoles = Object.keys(players).filter(r => r !== role && players[r].alive !== false);
+  const u = {
+    [`players/${role}/hand`]: [],
+    [`players/${role}/alive`]: false,
+  };
+  if (aliveRoles.length <= 1) {
+    u["game/winner"] = aliveRoles[0] || null;
+    u["status"] = "finished";
+  }
+  return u;
+}
 
-  if (!players[targetRole] || players[targetRole].alive === false) return;
-
+/**
+ * Kết quả khi thiefRole lấy lá ở vị trí stolenIdx trong tay targetRole.
+ * Dùng chung cho Pair và Triple (trước đây Triple thiếu các ca bom / Streaking).
+ */
+function stealResultUpdates(game, players, thiefRole, targetRole, stolenIdx, logNormal) {
   const targetHand = [...(players[targetRole].hand || [])];
-  if (targetHand.length === 0) return;
-
-  const validIndex =
-    Number.isInteger(cardIndex) && cardIndex >= 0 && cardIndex < targetHand.length;
-  const stolenIdx = validIndex ? cardIndex : Math.floor(Math.random() * targetHand.length);
   const stolen = targetHand[stolenIdx];
   const newTargetHand = targetHand.filter((_, i) => i !== stolenIdx);
+  const base = {
+    "game/phase": "play",
+    "game/pendingAction": null,
+    "game/nopeWindow": null,
+    "game/nopeChain": [],
+    "game/turn": thiefRole,
+    "game/attackStack": game.attackStack || 0,
+  };
+  const log = (msg) => ({ "game/log": [msg, ...(game.log || [])].slice(0, 20) });
 
   // ── Case A: trộm trúng Exploding Kitten đang giấu → THỦ PHẠM lãnh bom ──
   if (stolen.type === CARD_TYPES.EXPLODING_KITTEN) {
     const thiefHand = [...(players[thiefRole].hand || [])];
-    const thiefDefuseIdx = thiefHand.findIndex(c => c.type === CARD_TYPES.DEFUSE);
-    const logBase2 = `${players[thiefRole].name} stole a card from ${players[targetRole].name}`;
-
-    if (thiefDefuseIdx !== -1) {
-      const thiefHandAfterDefuse = thiefHand.filter((_, i) => i !== thiefDefuseIdx);
-      await update(ref(db, `rooms/${roomId}`), {
+    const defIdx = thiefHand.findIndex(c => c.type === CARD_TYPES.DEFUSE);
+    const msg = `${players[thiefRole].name} stole a card from ${players[targetRole].name}`;
+    if (defIdx !== -1) {
+      return {
+        ...base,
         [`players/${targetRole}/hand`]: newTargetHand,
-        [`players/${thiefRole}/hand`]: thiefHandAfterDefuse,
-        "game/discardPile": [...(game.discardPile || []), thiefHand[thiefDefuseIdx]],
+        [`players/${thiefRole}/hand`]: thiefHand.filter((_, i) => i !== defIdx),
+        "game/discardPile": [...(game.discardPile || []), thiefHand[defIdx]],
         "game/phase": "defuse",
-        "game/pendingAction": { type: "defuse", by: thiefRole, bomb: stolen },
-        "game/nopeWindow": null,
-        "game/turn": thiefRole,
-        "game/attackStack": game.attackStack || 0,
-        "game/log": [`💣 ${logBase2} — it was an Exploding Kitten! Used Defuse.`, ...(game.log || [])].slice(0, 20),
-      });
-    } else {
-      const newPlayers = { ...players, [thiefRole]: { ...players[thiefRole], alive: false } };
-      const nextPlayer = getNextLivingPlayer(newPlayers, thiefRole);
-      const aliveRoles = Object.keys(players).filter(r => r !== thiefRole && players[r].alive !== false);
-      const updates = {
-        [`players/${targetRole}/hand`]: newTargetHand,
-        [`players/${thiefRole}/hand`]: [],
-        [`players/${thiefRole}/alive`]: false,
-        "game/discardPile": [...(game.discardPile || []), stolen],
-        "game/phase": "play",
-        "game/pendingAction": null,
-        "game/nopeWindow": null,
-        "game/turn": nextPlayer,
-        "game/attackStack": 0,
-        "game/log": [`💥 ${logBase2} — it was an Exploding Kitten! ${players[thiefRole].name} exploded!`, ...(game.log || [])].slice(0, 20),
+        "game/pendingAction": { type: "defuse", by: thiefRole, bomb: stolen, keepTurn: true, returnTurn: thiefRole },
+        ...log(`💣 ${msg} — it was an Exploding Kitten! Used Defuse.`),
       };
-      if (aliveRoles.length <= 1) {
-        updates["game/winner"] = aliveRoles[0] || null;
-        updates["status"] = "finished";
-      }
-      await update(ref(db, `rooms/${roomId}`), updates);
     }
-    return;
+    const newPlayers = { ...players, [thiefRole]: { ...players[thiefRole], alive: false } };
+    return {
+      ...base,
+      [`players/${targetRole}/hand`]: newTargetHand,
+      ...explodeUpdates(players, thiefRole),
+      "game/discardPile": [...(game.discardPile || []), stolen],
+      "game/turn": getNextLivingPlayer(newPlayers, thiefRole),
+      "game/attackStack": 0,
+      ...log(`💥 ${msg} — it was an Exploding Kitten! ${players[thiefRole].name} exploded!`),
+    };
   }
 
   // ── Case B: trộm trúng Streaking Kitten, MỤC TIÊU vẫn đang giấu bom → MỤC TIÊU lãnh bom ──
@@ -1755,163 +1845,273 @@ export async function stealPairCard(roomId, thiefRole, targetRole, cardIndex = n
     const bombIdx = newTargetHand.findIndex(c => c.type === CARD_TYPES.EXPLODING_KITTEN);
     const hiddenBomb = newTargetHand[bombIdx];
     const handWithoutBomb = newTargetHand.filter((_, i) => i !== bombIdx);
-    const targetDefuseIdx = handWithoutBomb.findIndex(c => c.type === CARD_TYPES.DEFUSE);
+    const defIdx = handWithoutBomb.findIndex(c => c.type === CARD_TYPES.DEFUSE);
     const thiefHand = [...(players[thiefRole].hand || []), { ...stolen, marked: false }];
-    const logBase2 = `${players[targetRole].name}'s Streaking Kitten was stolen — the hidden bomb goes off!`;
-
-    if (targetDefuseIdx !== -1) {
-      const finalTargetHand = handWithoutBomb.filter((_, i) => i !== targetDefuseIdx);
-      await update(ref(db, `rooms/${roomId}`), {
-        [`players/${targetRole}/hand`]: finalTargetHand,
+    const msg = `${players[targetRole].name}'s Streaking Kitten was stolen — the hidden bomb goes off!`;
+    if (defIdx !== -1) {
+      return {
+        ...base,
+        [`players/${targetRole}/hand`]: handWithoutBomb.filter((_, i) => i !== defIdx),
         [`players/${thiefRole}/hand`]: thiefHand,
-        "game/discardPile": [...(game.discardPile || []), handWithoutBomb[targetDefuseIdx]],
+        "game/discardPile": [...(game.discardPile || []), handWithoutBomb[defIdx]],
         "game/phase": "defuse",
-        "game/pendingAction": { type: "defuse", by: targetRole, bomb: hiddenBomb },
-        "game/nopeWindow": null,
-        "game/turn": thiefRole,
-        "game/attackStack": game.attackStack || 0,
-        "game/log": [`💣 ${logBase2} Used Defuse.`, ...(game.log || [])].slice(0, 20),
-      });
-    } else {
-      const aliveRoles = Object.keys(players).filter(r => r !== targetRole && players[r].alive !== false);
-      const updates = {
-        [`players/${targetRole}/hand`]: [],
-        [`players/${targetRole}/alive`]: false,
-        [`players/${thiefRole}/hand`]: thiefHand,
-        "game/discardPile": [...(game.discardPile || []), hiddenBomb],
-        "game/phase": "play",
-        "game/pendingAction": null,
-        "game/nopeWindow": null,
-        "game/turn": thiefRole,
-        "game/attackStack": game.attackStack || 0,
-        "game/log": [`💥 ${logBase2} ${players[targetRole].name} exploded!`, ...(game.log || [])].slice(0, 20),
+        "game/pendingAction": { type: "defuse", by: targetRole, bomb: hiddenBomb, keepTurn: true, returnTurn: thiefRole },
+        ...log(`💣 ${msg} Used Defuse.`),
       };
-      if (aliveRoles.length <= 1) {
-        updates["game/winner"] = aliveRoles[0] || null;
-        updates["status"] = "finished";
-      }
-      await update(ref(db, `rooms/${roomId}`), updates);
     }
-    return;
+    return {
+      ...base,
+      ...explodeUpdates(players, targetRole),
+      [`players/${thiefRole}/hand`]: thiefHand,
+      "game/discardPile": [...(game.discardPile || []), hiddenBomb],
+      ...log(`💥 ${msg} ${players[targetRole].name} exploded!`),
+    };
   }
 
-  // ── Trường hợp bình thường (giữ nguyên logic gốc) ──
-  const thiefHand = [...(players[thiefRole].hand || []), stolen];
-  const logMsg = `${players[thiefRole].name} stole a card from ${players[targetRole].name}! Still must draw.`;
-
-  await update(ref(db, `rooms/${roomId}`), {
-    [`players/${thiefRole}/hand`]: thiefHand,
+  // ── Bình thường ──
+  return {
+    ...base,
+    [`players/${thiefRole}/hand`]: [...(players[thiefRole].hand || []), { ...stolen, marked: false }],
     [`players/${targetRole}/hand`]: newTargetHand,
-    "game/phase": "play",
-    "game/pendingAction": null,
-    "game/nopeWindow": null,
-    "game/turn": thiefRole,
-    "game/attackStack": game.attackStack || 0,
-    "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
+    ...log(logNormal(stolen)),
+  };
+}
+
+/** Kiểm tra chung cho bước chọn mục tiêu trộm bài */
+function stealAllowed(game, players, thiefRole, targetRole, phase, type) {
+  const pending = game?.pendingAction;
+  return game?.phase === phase && pending?.type === type && pending.by === thiefRole
+    && !nopeOpen(game) // phải chờ hết cửa sổ Nope — trước đây trộm xong trước khi ai kịp Nope
+    && targetRole !== thiefRole && players?.[targetRole] && players[targetRole].alive !== false;
+}
+
+// Pair steal: thief chose a target AND a specific (face-down) card position to steal.
+// cardIndex is the position the thief picked while the card was still face-down.
+// Falls back to random only if no valid index is provided (backwards compatible).
+export async function stealPairCard(roomId, thiefRole, targetRole, cardIndex = null) {
+  return roomTx(roomId, (room, commit) => {
+    const { game, players } = room;
+    if (!stealAllowed(game, players, thiefRole, targetRole, "pair_target", "pair")) return;
+
+    const targetHand = players[targetRole].hand || [];
+    if (targetHand.length === 0) {
+      commit({
+        ...buildResolutionUpdates({ type: "default" }, game, players),
+        "game/log": [`${players[targetRole].name} has no cards — nothing to steal.`, ...(game.log || [])].slice(0, 20),
+      });
+      return;
+    }
+    const validIndex = Number.isInteger(cardIndex) && cardIndex >= 0 && cardIndex < targetHand.length;
+    const stolenIdx = validIndex ? cardIndex : Math.floor(Math.random() * targetHand.length);
+    commit(stealResultUpdates(game, players, thiefRole, targetRole, stolenIdx,
+      () => `${players[thiefRole].name} stole a card from ${players[targetRole].name}! Still must draw.`));
   });
 }
 
+const UNNAMEABLE_TYPES = new Set([CARD_TYPES.EXPLODING_KITTEN, CARD_TYPES.IMPLODING_KITTEN]);
+
 export async function stealTripleCard(roomId, thiefRole, targetRole, cardType) {
-  const snap = await get(ref(db, `rooms/${roomId}`));
-  const room = snap.val();
-  const { game, players } = room;
+  return roomTx(roomId, (room, commit) => {
+    const { game, players } = room;
+    if (!stealAllowed(game, players, thiefRole, targetRole, "triple_target", "triple")) return;
+    if (!cardType || UNNAMEABLE_TYPES.has(cardType)) return;
 
-  if (!players[targetRole] || players[targetRole].alive === false) return;
-
-  const targetHand = [...(players[targetRole].hand || [])];
-  const matchIdx = targetHand.findIndex(c => c.type === cardType);
-  const thiefHand = [...(players[thiefRole].hand || [])];
-
-  if (matchIdx !== -1) {
-    const stolen = targetHand[matchIdx];
-    const newTargetHand = targetHand.filter((_, i) => i !== matchIdx);
-    const newThiefHand = [...thiefHand, stolen];
-
-    const logMsg = `${players[thiefRole].name} stole ${CARD_META[cardType]?.label ?? cardType} from ${players[targetRole].name}!`;
-
-    await update(ref(db, `rooms/${roomId}`), {
-      [`players/${thiefRole}/hand`]: newThiefHand,
-      [`players/${targetRole}/hand`]: newTargetHand,
-      "game/phase": "play",
-      "game/pendingAction": null,
-      "game/nopeWindow": null,
-      "game/turn": thiefRole,
-      "game/attackStack": game.attackStack || 0,
-      "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
-    });
-  } else {
-    const logMsg = `${players[thiefRole].name} tried to steal ${CARD_META[cardType]?.label ?? cardType} from ${players[targetRole].name}, but they didn't have one! 3 cats wasted.`;
-
-    await update(ref(db, `rooms/${roomId}`), {
-      "game/phase": "play",
-      "game/pendingAction": null,
-      "game/nopeWindow": null,
-      "game/turn": thiefRole,
-      "game/attackStack": game.attackStack || 0,
-      "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
-    });
-  }
+    const targetHand = players[targetRole].hand || [];
+    const matchIdx = targetHand.findIndex(c => c.type === cardType);
+    const label = CARD_META[cardType]?.label ?? cardType;
+    if (matchIdx === -1) {
+      commit({
+        ...buildResolutionUpdates({ type: "default" }, game, players),
+        "game/turn": thiefRole,
+        "game/attackStack": game.attackStack || 0,
+        "game/log": [`${players[thiefRole].name} tried to steal ${label} from ${players[targetRole].name}, but they didn't have one! 3 cats wasted.`, ...(game.log || [])].slice(0, 20),
+      });
+      return;
+    }
+    commit(stealResultUpdates(game, players, thiefRole, targetRole, matchIdx,
+      () => `${players[thiefRole].name} stole ${label} from ${players[targetRole].name}!`));
+  });
 }
 
 export async function closeSeeTheFuture(roomId) {
-  await update(ref(db, `rooms/${roomId}/game`), {
-    seeTheFuture: null,
-    phase: "play",
-    nopeWindow: null,
+  return roomTx(roomId, (room, commit) => {
+    if (room.game?.phase !== "see_future") return; // đóng muộn không được ghi đè phase mới
+    commit({ "game/seeTheFuture": null, "game/phase": "play", "game/nopeWindow": null });
   });
 }
 
+/**
+ * Sắp xếp lại 3 lá trên cùng. Chỉ nhận THỨ TỰ (theo id) của đúng các lá đã
+ * được xem — trước đây ghi thẳng lá bài do client gửi lên (có thể chèn lá bất
+ * kỳ) và luôn bỏ 3 lá dù bộ bài còn ít hơn 3.
+ */
 export async function reorderAlterTheFuture(roomId, playerRole, reorderedCards) {
-  const snap = await get(ref(db, `rooms/${roomId}`));
-  const room = snap.val();
-  const { game } = room;
+  return roomTx(roomId, (room, commit) => {
+    const { game } = room;
+    const alter = game?.alterTheFuture;
+    if (!game || game.phase !== "alter_future" || alter?.forPlayer !== playerRole) return;
 
-  if (!game || game.turn !== playerRole) return;
+    const shown = alter.cards || [];
+    const ids = (reorderedCards || []).map(c => c?.id);
+    if (ids.length !== shown.length || new Set(ids).size !== ids.length) return;
+    const byId = Object.fromEntries(shown.map(c => [c.id, c]));
+    if (!ids.every(id => byId[id])) return;
 
-  // The reorderedCards come from the UI in display order (top to bottom)
-  // We need to put them back on the draw pile in reverse order so they draw in the correct sequence
-  const drawPile = [...(game.drawPile || [])];
+    const drawPile = [...(game.drawPile || [])];
+    const topIds = drawPile.slice(-shown.length).map(c => c.id);
+    if (!topIds.every(id => byId[id])) return; // bộ bài đã đổi từ lúc xem
 
-  // Remove the top 3 cards that were revealed
-  drawPile.pop();
-  drawPile.pop();
-  drawPile.pop();
+    drawPile.splice(drawPile.length - shown.length, shown.length);
+    // UI gửi theo thứ tự trên → dưới; đỉnh bộ bài là cuối mảng
+    for (let i = ids.length - 1; i >= 0; i--) drawPile.push(byId[ids[i]]);
 
-  // Add the reordered cards back in reverse order (so they draw in the player's chosen order)
-  for (let i = reorderedCards.length - 1; i >= 0; i--) {
-    drawPile.push(reorderedCards[i]);
-  }
-
-  await update(ref(db, `rooms/${roomId}`), {
-    "game/drawPile": drawPile,
-    "game/alterTheFuture": null,
-    "game/phase": "play",
-    "game/pendingAction": null,
-    "game/nopeWindow": null,
+    commit({
+      "game/drawPile": drawPile,
+      "game/alterTheFuture": null,
+      "game/phase": "play",
+      "game/pendingAction": null,
+      "game/nopeWindow": null,
+    });
   });
 }
 
+/**
+ * Chơi lại: ghi cờ rematch và — nếu mọi người còn online đã sẵn sàng — chia ván
+ * mới, tất cả trong MỘT transaction. Bản cũ: cờ của người offline chặn mãi, và
+ * 2 client có thể cùng gọi startGame (chia bài 2 lần).
+ */
 export async function requestRematch(roomId, playerRole) {
-  const playersRef = ref(db, `rooms/${roomId}/players`);
-  await set(ref(db, `rooms/${roomId}/players/${playerRole}/rematch`), true);
-
-  await runTransaction(playersRef, (players) => {
-    if (!players) return players;
-    const allWant = Object.values(players).every(p => p.rematch === true);
-    if (!allWant) return players;
-    const reset = { ...players };
-    Object.keys(reset).forEach(role => {
-      reset[role] = { ...reset[role], rematch: false };
-    });
-    return reset;
+  return roomTx(roomId, (room, commit) => {
+    const players = room.players || {};
+    if (!players[playerRole] || room.status !== "finished") return;
+    const want = { ...players, [playerRole]: { ...players[playerRole], rematch: true } };
+    const online = Object.keys(want).filter(r => want[r]?.online !== false);
+    if (online.length >= 2 && online.every(r => want[r].rematch === true)) {
+      commit(buildNewGameUpdates(want));
+    } else {
+      commit({ [`players/${playerRole}/rematch`]: true });
+    }
   });
+}
 
-  const snap = await get(playersRef);
-  const players = snap.val();
-  const anyStillSet = Object.values(players).some(p => p.rematch === true);
+// ─── Favor: chọn mục tiêu ────────────────────────────────────────────────────
+// Thay cho việc UI tự ghi thẳng pendingAction/nopeWindow (không kiểm tra gì).
+export async function chooseFavorTarget(roomId, byRole, targetRole) {
+  return roomTx(roomId, (room, commit) => {
+    const { game, players } = room;
+    const pending = game?.pendingAction;
+    if (game?.phase !== "favor_choose_target" || pending?.type !== "favor" || pending.by !== byRole) return;
+    if (targetRole === byRole || !players?.[targetRole] || players[targetRole].alive === false) return;
 
-  if (!anyStillSet) {
-    await update(ref(db, `rooms/${roomId}`), { status: "waiting", game: null });
-    await startGame(roomId);
+    if ((players[targetRole].hand || []).length === 0) {
+      commit({
+        ...buildResolutionUpdates({ type: "default" }, game, players),
+        "game/log": [`${players[targetRole].name} has no cards to give.`, ...(game.log || [])].slice(0, 20),
+      });
+      return;
+    }
+    const pendingObj = { ...pending, target: targetRole, nopeWindowPhase: "favor_give" };
+    const logMsg = `${players[byRole].name} asked ${players[targetRole].name} for a Favor.`;
+    if (anyPlayerHasNope(players, byRole)) {
+      commit({
+        "game/phase": "nope_window",
+        "game/nopeChain": [],
+        "game/nopeWindow": { open: true, expiresAt: Date.now() + 5000, pendingType: "favor", isCurrentlyNoped: false },
+        "game/pendingAction": pendingObj,
+        "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
+      });
+    } else {
+      commit({
+        "game/pendingAction": pendingObj,
+        ...buildResolutionUpdates(pendingObj, game, players),
+        "game/log": [logMsg, ...(game.log || [])].slice(0, 20),
+      });
+    }
+  });
+}
+
+// ─── Người chơi bị treo (mất kết nối) ────────────────────────────────────────
+/** Ai đang phải thao tác ở trạng thái hiện tại (null = không ai / đang chờ Nope) */
+export function stalledRole(game) {
+  if (!game || game.nopeWindow?.open) return null;
+  const p = game.pendingAction;
+  switch (game.phase) {
+    case "play": return game.turn;
+    case "favor_give": return p?.target ?? null;
+    case "defuse":
+    case "place_imploding":
+    case "favor_choose_target":
+    case "mark_choose_target":
+    case "pair_target":
+    case "triple_target": return p?.by ?? null;
+    case "see_future": return game.seeTheFuture?.forPlayer ?? null;
+    case "alter_future": return game.alterTheFuture?.forPlayer ?? null;
+    default: return null;
   }
+}
+
+/**
+ * Bất kỳ client nào cũng gọi được khi người đang phải thao tác đã offline đủ
+ * lâu. Chỉ có hiệu lực nếu LÚC GHI người đó vẫn offline và trạng thái vẫn đúng
+ * như client đã thấy (expectedPhase/expectedRole) → gọi trùng cũng không sao.
+ */
+export async function resolveOfflineStall(roomId, expectedRole, expectedPhase) {
+  return roomTx(roomId, (room, commit) => {
+    const { game, players } = room;
+    if (!game || room.status !== "playing" || game.phase !== expectedPhase) return;
+    const role = stalledRole(game);
+    if (!role || role !== expectedRole || players?.[role]?.online !== false) return;
+    const name = players[role].name;
+    const note = (msg) => [`⏱ ${name} is offline — ${msg}`, ...(game.log || [])].slice(0, 20);
+    const pending = game.pendingAction;
+
+    switch (game.phase) {
+      case "play": {
+        // bỏ lượt (như Skip, không rút bài)
+        const stack = Math.max(0, (game.attackStack || 0) - 1);
+        commit({
+          "game/turn": stack > 0 ? role : getNextLivingPlayer(players, role),
+          "game/attackStack": stack,
+          "game/log": note("turn skipped."),
+        });
+        return;
+      }
+      case "favor_give": {
+        const hand = players[role].hand || [];
+        if (hand.length === 0) return;
+        const pick = hand[Math.floor(Math.random() * hand.length)];
+        let u = null;
+        giveFavorCardTx(room, (x) => { u = x; }, role, pick.id);
+        if (u) commit({ ...u, "game/log": [...note("gave a random card."), ...(u["game/log"] || []).slice(0, 1)].slice(0, 20) });
+        return;
+      }
+      case "defuse": {
+        const pos = Math.floor(Math.random() * ((game.drawPile || []).length + 1));
+        let u = null;
+        placeBombAfterDefuseTx(room, (x) => { u = x; }, role, pos);
+        if (u) commit({ ...u, "game/log": note("bomb placed at a random spot.") });
+        return;
+      }
+      case "place_imploding": {
+        const pos = Math.floor(Math.random() * ((game.drawPile || []).length + 1));
+        let u = null;
+        placeImplodingKittenTx(room, (x) => { u = x; }, role, pos);
+        if (u) commit({ ...u, "game/log": note("Imploding Kitten placed at a random spot.") });
+        return;
+      }
+      default:
+        // đang chọn mục tiêu / xem bài → huỷ hành động, quay về lượt
+        commit({
+          "game/phase": "play",
+          "game/pendingAction": null,
+          "game/nopeWindow": null,
+          "game/nopeChain": [],
+          "game/seeTheFuture": null,
+          "game/alterTheFuture": null,
+          "game/turn": pending?.savedTurn || game.turn,
+          "game/attackStack": pending?.savedAttackStack ?? game.attackStack ?? 0,
+          "game/log": note("action cancelled."),
+        });
+    }
+  });
 }

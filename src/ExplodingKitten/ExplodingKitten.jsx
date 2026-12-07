@@ -14,7 +14,11 @@ import {
   giveFavorCard, stealPairCard, stealTripleCard, closeSeeTheFuture, requestRematch,
   resolveNopeWindow, reorderAlterTheFuture, performMark,
   CARD_META, CARD_TYPES, CAT_CARD_TYPES, tradeFiveCatsForDefuse, placeImplodingKitten,
+  chooseFavorTarget, resolveOfflineStall, stalledRole,
 } from './ExplodingKittenService';
+
+/* Người đang phải thao tác mà offline quá lâu → client khác tự xử lý thay */
+const OFFLINE_STALL_MS = 15000;
 
 // ── Inject styles at module level, not in useEffect ──
 // Always (re)write textContent so HMR/dev edits pick up the freshest CSS.
@@ -206,12 +210,24 @@ export default function ExplodingKitten() {
 
   useEffect(() => {
     if (!nopeWindow?.open || !pending) return;
-    if (pending.by !== myRole) return;
+    // Trước đây CHỈ người đánh bài mới resolve → họ rớt mạng là game kẹt mãi.
+    // Giờ mọi client đều hẹn giờ; người đánh bài resolve trước, người khác dự
+    // phòng sau 2s. Transaction phía service đảm bảo chỉ resolve một lần.
     if (nopeTimerRef.current) clearTimeout(nopeTimerRef.current);
     const delay = Math.max(0, (nopeWindow.expiresAt || 0) - Date.now());
-    nopeTimerRef.current = setTimeout(() => resolveNopeWindow(roomId), delay + 300);
+    const grace = pending.by === myRole ? 300 : 2000;
+    nopeTimerRef.current = setTimeout(() => resolveNopeWindow(roomId), delay + grace);
     return () => clearTimeout(nopeTimerRef.current);
   }, [nopeWindow?.expiresAt, nopeWindow?.open, pending?.by, myRole, roomId]);
+
+  /* Người đang phải thao tác offline ≥ 15s → tự bỏ lượt / đưa bài / đặt bom ngẫu nhiên */
+  const stallRole = roomData?.status === 'playing' ? stalledRole(game) : null;
+  const stallOffline = !!stallRole && players?.[stallRole]?.online === false;
+  useEffect(() => {
+    if (!stallOffline || !roomId) return;
+    const t = setTimeout(() => resolveOfflineStall(roomId, stallRole, phase), OFFLINE_STALL_MS);
+    return () => clearTimeout(t);
+  }, [stallOffline, stallRole, phase, roomId]);
 
   useEffect(() => {
     if (myTurn) SoundManager.play('myTurn');
@@ -350,35 +366,16 @@ export default function ExplodingKitten() {
     setSelectedCards([]);
   }, [selectedCards, roomId, myRole, showToast]);
 
-  const handleSelectFavorTarget = useCallback((targetRole) => {
-    update(ref(db, `rooms/${roomId}`), {
-      'game/pendingAction': { ...pending, target: targetRole },
-      'game/phase': 'nope_window',
-      'game/nopeWindow': {
-        open: true,
-        expiresAt: Date.now() + 5000,
-        pendingType: 'favor',
-        isCurrentlyNoped: false,
-      },
-      'game/nopeChain': [],
-    });
-  }, [roomId, pending]);
+  const handleSelectFavorTarget = useCallback(
+    (targetRole) => chooseFavorTarget(roomId, myRole, targetRole), [roomId, myRole]);
 
   const handlePlaceBomb = useCallback((pos) => placeBombAfterDefuse(roomId, myRole, pos), [roomId, myRole]);
   const handleGiveCard = useCallback((cId) => giveFavorCard(roomId, myRole, cId), [roomId, myRole]);
-  const handleStealCard = useCallback((target, cardIndex) => {
-    update(ref(db, `rooms/${roomId}`), {
-      'game/pendingAction': { ...pending, target },
-    });
-    stealPairCard(roomId, myRole, target, cardIndex);
-  }, [roomId, myRole, pending]);
-  const handleStealTriple = useCallback((target, cardType) => {
-    update(ref(db, `rooms/${roomId}`), {
-      'game/pendingAction': { ...pending, target },
-    });
-    stealTripleCard(roomId, myRole, target, cardType);
-  }, [roomId, myRole, pending]);
-  const handleChooseFavorTarget = useCallback((targetRole) => playCard(roomId, myRole, pending?.favorCardId || '', { targetRole }), [roomId, myRole, pending?.favorCardId]);
+  const handleStealCard = useCallback(
+    (target, cardIndex) => stealPairCard(roomId, myRole, target, cardIndex), [roomId, myRole]);
+  const handleStealTriple = useCallback(
+    (target, cardType) => stealTripleCard(roomId, myRole, target, cardType), [roomId, myRole]);
+  const handleChooseFavorTarget = handleSelectFavorTarget;
   const handleCloseFuture = useCallback(() => closeSeeTheFuture(roomId), [roomId]);
   const handleReorderAlterFuture = useCallback((reorderedCards) => reorderAlterTheFuture(roomId, myRole, reorderedCards), [roomId, myRole]);
   const handleRematch = useCallback(() => requestRematch(roomId, myRole), [roomId, myRole]);
@@ -689,6 +686,7 @@ function GameBoardScreen({
   selectedCards, onCardClick, onPreSelect, onDrawCard,
   onPlaceBomb, onGiveCard, onStealCard, onStealTriple,
   onPlaceImploding, onCloseFuture, onReorderAlterFuture, onRematch, toast, onMarkTarget,
+  onSelectFavorTarget,
 }) {
   const gameOver = game?.winner;
   const drawPile = game?.drawPile || [];
@@ -1129,7 +1127,15 @@ function GameBoardScreen({
           <div className="ek-gameover-burst">{isMe ? '🏆' : '💥'}</div>
           <h2 className="ek-gameover-name">{winnerPlayer?.name} Wins!</h2>
           <p className="ek-gameover-sub">{isMe ? 'You survived the kittens!' : 'Better luck next time.'}</p>
-          <button className="ek-start-btn ek-start-ready" onClick={onRematch}>Play Again</button>
+          <button className="ek-start-btn ek-start-ready" onClick={onRematch} disabled={!!players[myRole]?.rematch}>
+            {players[myRole]?.rematch ? 'Waiting for others…' : 'Play Again'}
+          </button>
+          {Object.values(players).some(p => p?.rematch) && (
+            <p className="ek-gameover-sub">
+              {Object.values(players).filter(p => p?.rematch).length}/
+              {Object.values(players).filter(p => p?.online !== false).length} ready
+            </p>
+          )}
         </div>
       </div>
     );
@@ -1361,12 +1367,12 @@ function GameBoardScreen({
           <FavorGivePanel myHand={myHand} requesterName={players[pending?.by]?.name || '?'} onGive={onGiveCard} />
         </div>
       )}
-      {phase === 'pair_target' && pending?.by === myRole && !fxBusy && (
+      {phase === 'pair_target' && pending?.by === myRole && !nopeWindow?.open && !fxBusy && (
         <div className="ek-overlay-panel">
           <PairTargetPanel players={players} myRole={myRole} onSteal={onStealCard} />
         </div>
       )}
-      {phase === 'triple_target' && pending?.by === myRole && !fxBusy && (
+      {phase === 'triple_target' && pending?.by === myRole && !nopeWindow?.open && !fxBusy && (
         <div className="ek-overlay-panel">
           <TripleStealPanel players={players} myRole={myRole} onSteal={onStealTriple} />
         </div>
