@@ -1,5 +1,5 @@
 import { db } from "../firebase";
-import { ref, update, get } from "firebase/database";
+import { ref, runTransaction } from "firebase/database";
 import { rejoinRoom } from "../roomService";
 
 export const LUDO_COLORS = ["r", "g", "y", "b"];
@@ -178,6 +178,57 @@ export function calcAvailableMoves(pawns, dice, color, cachePath) {
     return moves;
 }
 
+// ─── BOARD OCCUPANCY ─────────────────────────────────────────────────────────
+/**
+ * Bản đồ ô → quân đang đứng, DỰNG LẠI TỪ VỊ TRÍ QUÂN mỗi lần cần.
+ * Trước đây dùng `ludo.cachePath` lưu riêng trên Firebase — một bản sao có thể
+ * lệch khỏi vị trí quân thật (ghi đè đồng thời, reconnect...) khiến luật ăn
+ * quân / chặn đường sai. Vị trí quân là nguồn sự thật duy nhất.
+ */
+export function buildOccupancy(playerData) {
+    const occ = {};
+    for (const [slot, pd] of Object.entries(playerData || {})) {
+        for (const p of pd?.pawns || []) {
+            if (p.active && !p.complete) occ[p.position] = { id: p.id, color: pd.color, slot };
+        }
+    }
+    return occ;
+}
+
+/** Danh sách slot theo thứ tự lượt (player1 → player4) */
+function turnOrder(ludo) {
+    return Object.keys(ludo.playerData || {}).sort();
+}
+
+function nextSlot(ludo, role) {
+    const order = turnOrder(ludo);
+    const i = order.indexOf(role);
+    return order[(i + 1) % order.length];
+}
+
+/** Chuyển sang trạng thái "chờ tung" — của người kế tiếp nếu passTurn */
+function toRollPhase(ludo, role, passTurn) {
+    ludo.dice = [];
+    ludo.phase = "roll";
+    if (passTurn) ludo.currentTurn = nextSlot(ludo, role);
+    ludo.turnSeq = (ludo.turnSeq || 0) + 1;
+}
+
+/*
+ * Mọi thao tác ghi đều dùng runTransaction + kiểm tra lượt/phase trên dữ liệu
+ * MỚI NHẤT của server. Trước đây là get() rồi update(): bấm nhanh 2 lần (hoặc
+ * 2 tab) sẽ tung lại xúc xắc / đi 2 nước / chuyển lượt 2 lần.
+ * Lưu ý: callback có thể được gọi lần đầu với null (chưa có cache) — trả về
+ * null để SDK lấy dữ liệu thật từ server rồi gọi lại, KHÔNG trả undefined
+ * (undefined = huỷ transaction).
+ */
+function ludoTx(roomId, fn) {
+    return runTransaction(ref(db, `rooms/${roomId}/ludo`), (ludo) => {
+        if (ludo === null) return null;
+        return fn(ludo);
+    });
+}
+
 // ─── FIREBASE FUNCTIONS ───────────────────────────────────────────────────────
 
 // ─── RECONNECT (F5) ──────────────────────────────────────────────────────────
@@ -187,17 +238,10 @@ export async function rejoinLudo(roomId, role) {
     return rejoinRoom(roomId, role);
 }
 
-export async function startLudoGame(roomId) {
-    const snap = await get(ref(db, `rooms/${roomId}`));
-    const room = snap.val();
-    const players = room.players || {};
-    const playerSlots = Object.keys(players);
-
-    const SLOT_COLORS = ["r", "g", "y", "b"];
+function buildInitialLudo(players) {
+    const playerSlots = Object.keys(players || {}).sort();
     const colorMap = {};
-    playerSlots.forEach((slot, i) => {
-        colorMap[slot] = SLOT_COLORS[i];
-    });
+    playerSlots.forEach((slot, i) => { colorMap[slot] = LUDO_COLORS[i]; });
 
     const playerData = {};
     playerSlots.forEach(slot => {
@@ -215,199 +259,164 @@ export async function startLudoGame(roomId) {
         };
     });
 
-    await update(ref(db, `rooms/${roomId}`), {
-        status: "playing",
-        ludo: {
-            playerData,
-            colorMap,
-            currentTurn: playerSlots[0],
-            dice: [],
-            phase: "roll",
-            roundOver: false,
-            winner: null,
-            cachePath: {},
-            rematch: {},
-        },
+    return {
+        playerData,
+        colorMap,
+        currentTurn: playerSlots[0],
+        dice: [],
+        phase: "roll",
+        roundOver: false,
+        winner: null,
+        cachePath: {},
+        rematch: {},
+        turnSeq: 0,
+    };
+}
+
+export async function startLudoGame(roomId) {
+    await runTransaction(ref(db, `rooms/${roomId}`), (room) => {
+        if (room === null) return null;
+        if (room.status === "playing" && room.ludo && !room.ludo.roundOver) return; // đã bắt đầu
+        room.status = "playing";
+        room.ludo = buildInitialLudo(room.players);
+        return room;
     });
 }
 
 export async function rollDiceFirebase(roomId, role) {
-    const snap = await get(ref(db, `rooms/${roomId}/ludo`));
-    const ludo = snap.val();
-    if (!ludo || ludo.currentTurn !== role || ludo.phase !== "roll") return;
-
-    const dice = [rollDie()];
-    await update(ref(db, `rooms/${roomId}/ludo`), {
-        dice,
-        phase: "move",
-        lastRolledBy: role,
+    await ludoTx(roomId, (ludo) => {
+        if (ludo.roundOver || ludo.currentTurn !== role || ludo.phase !== "roll") return;
+        ludo.dice = [rollDie()];
+        ludo.phase = "move";
+        ludo.lastRolledBy = role;
+        ludo.turnSeq = (ludo.turnSeq || 0) + 1;
+        return ludo;
     });
 }
 
+/**
+ * Đi quân. Nước đi được KIỂM TRA LẠI trên trạng thái mới nhất: chỉ chấp nhận
+ * nếu đúng lượt, đúng phase và pawnId nằm trong danh sách nước hợp lệ.
+ * Trả về { captured, winner } theo kết quả THẬT đã ghi, hoặc null nếu bị từ chối.
+ */
 export async function movePawn(roomId, role, move) {
-    const snap = await get(ref(db, `rooms/${roomId}/ludo`));
-    const ludo = snap.val();
-    if (!ludo) return;
+    let outcome = null;
+    const res = await ludoTx(roomId, (ludo) => {
+        outcome = null;
+        if (ludo.roundOver || ludo.currentTurn !== role || ludo.phase !== "move") return;
+        const pd = ludo.playerData?.[role];
+        const dice = ludo.dice || [];
+        if (!pd || dice.length === 0) return;
 
-    const pd = ludo.playerData[role];
-    const color = pd.color;
-    const pathArr = PATH[color];
-    const dice = ludo.dice;
-    const diceSum = dice.reduce((a, b) => a + b, 0);
-    const newCache = { ...(ludo.cachePath || {}) };
+        const occ = buildOccupancy(ludo.playerData);
+        const legal = calcAvailableMoves(pd.pawns, dice, pd.color, occ);
+        if (!legal.some(m => m.pawnId === move.pawnId)) return;
 
-    // Clone pawns
-    const pawns = pd.pawns.map(p => ({ ...p }));
-    const pawnIdx = pawns.findIndex(p => p.id === move.pawnId);
-    const pawn = { ...pawns[pawnIdx] };
-
-    // Remove pawn from old cache position
-    if (pawn.active) {
-        newCache[pawn.position] = null;
-    }
-
-    let captured = false;
-
-    if (!pawn.active) {
-        // Entering the board
-        pawn.active = true;
-        pawn.position = pathArr[0];
-    } else {
-        // Move forward
-        const curIdx = pathArr.indexOf(pawn.position);
-        const newIdx = curIdx + diceSum;
-        pawn.position = pathArr[newIdx];
-
-        // Last position in path = home center → complete
-        if (newIdx === pathArr.length - 1) {
-            pawn.complete = true;
-            pawn.active = false;
-            // Don't occupy the final (shared center) square in cache
+        const pathArr = PATH[pd.color];
+        const pawn = pd.pawns.find(p => p.id === move.pawnId);
+        if (!pawn.active) {
+            pawn.active = true;
+            pawn.position = pathArr[0];
+        } else {
+            const newIdx = pathArr.indexOf(pawn.position) + dice.reduce((a, b) => a + b, 0);
+            pawn.position = pathArr[newIdx];
+            if (newIdx === pathArr.length - 1) {
+                pawn.complete = true;
+                pawn.active = false;
+            }
         }
-    }
 
-    // Place pawn in new cache position (unless complete)
-    if (!pawn.complete) {
-        newCache[pawn.position] = { id: pawn.id, color, slot: role };
-    }
-
-    pawns[pawnIdx] = pawn;
-
-    const updates = {};
-
-    // Handle capture — derived from the AUTHORITATIVE fresh cachePath (read from
-    // Firebase in this function), not from the UI-computed move.captureId.
-    // The UI's calcAvailableMoves may be based on a slightly stale cache snapshot,
-    // which would otherwise cause a legal capture to be silently skipped even
-    // though the player landed exactly on the enemy square. Recomputing here
-    // guarantees a capture always happens when the fresh board state says so.
-    const landingPos = pawn.position;
-    const occupant = ludo.cachePath?.[landingPos]; // {id, color, slot} of pawn being captured
-    if (occupant && occupant.slot !== role && !SAFE_SQUARES.has(landingPos)) {
-        const slot = occupant.slot;
-        const slotPd = ludo.playerData[slot];
-        const capIdx = slotPd.pawns.findIndex(p => p.id === occupant.id);
-        if (capIdx >= 0) {
-            const capPawn = { ...slotPd.pawns[capIdx] };
-            capPawn.active = false;
-            capPawn.position = START_POSITIONS[slotPd.color][capPawn.id - 1];
-
-            const newSlotPawns = slotPd.pawns.map((p, i) => (i === capIdx ? capPawn : p));
-            updates[`ludo/playerData/${slot}/pawns`] = newSlotPawns;
-            captured = true;
+        // Ăn quân: theo bàn cờ thật lúc này, không tin captureId của client
+        let captured = false;
+        const victim = !pawn.complete ? occ[pawn.position] : null;
+        if (victim && victim.slot !== role && !SAFE_SQUARES.has(pawn.position)) {
+            const vPd = ludo.playerData[victim.slot];
+            const vPawn = vPd.pawns.find(p => p.id === victim.id);
+            if (vPawn) {
+                vPawn.active = false;
+                vPawn.position = START_POSITIONS[vPd.color][vPawn.id - 1];
+                captured = true;
+            }
         }
-    }
 
-    updates[`ludo/playerData/${role}/pawns`] = pawns;
-    updates[`ludo/cachePath`] = newCache;
+        // giữ cachePath cho client cũ còn đọc field này
+        ludo.cachePath = buildOccupancy(ludo.playerData);
 
-    // Check win
-    const allComplete = pawns.every(p => p.complete);
-    if (allComplete) {
-        updates[`ludo/roundOver`] = true;
-        updates[`ludo/winner`] = role;
-        updates[`ludo/phase`] = "done";
-        updates[`ludo/playerData/${role}/score`] = (pd.score || 0) + 1;
-    } else {
-        // Determine next turn
-        const pass = shouldPassTurn(dice);
-        if (pass) {
-            const playerSlots = Object.keys(ludo.playerData);
-            const curIdx = playerSlots.indexOf(role);
-            const nextIdx = (curIdx + 1) % playerSlots.length;
-            updates[`ludo/currentTurn`] = playerSlots[nextIdx];
+        const won = pd.pawns.every(p => p.complete);
+        if (won) {
+            ludo.roundOver = true;
+            ludo.winner = role;
+            ludo.phase = "done";
+            ludo.dice = [];
+            ludo.rematch = {};
+            pd.score = (pd.score || 0) + 1;
+            ludo.turnSeq = (ludo.turnSeq || 0) + 1;
+        } else {
+            toRollPhase(ludo, role, shouldPassTurn(dice));
         }
-        // If not passing (rolled a 6), same player rolls again
-        updates[`ludo/dice`] = [];
-        updates[`ludo/phase`] = "roll";
-    }
-
-    await update(ref(db, `rooms/${roomId}`), updates);
-
-    // Return the AUTHORITATIVE outcome so the UI can show correct feedback —
-    // the client-side move.captureId may be stale, but this is what actually
-    // happened on the board.
-    return { captured, winner: allComplete, complete: allComplete };
+        outcome = { captured, winner: won, complete: won };
+        return ludo;
+    });
+    return res.committed ? outcome : null;
 }
 
 export async function passTurnFirebase(roomId, role) {
-    const snap = await get(ref(db, `rooms/${roomId}/ludo`));
-    const ludo = snap.val();
-    if (!ludo) return;
-
-    const playerSlots = Object.keys(ludo.playerData);
-    const curIdx = playerSlots.indexOf(role);
-    const nextIdx = (curIdx + 1) % playerSlots.length;
-
-    await update(ref(db, `rooms/${roomId}/ludo`), {
-        currentTurn: playerSlots[nextIdx],
-        dice: [],
-        phase: "roll",
+    await ludoTx(roomId, (ludo) => {
+        if (ludo.roundOver || ludo.currentTurn !== role) return;
+        toRollPhase(ludo, role, true);
+        return ludo;
     });
 }
 
-// ─── NEW: xử lý khi tung xúc xắc xong nhưng KHÔNG có nước đi hợp lệ ─────────
-// Khác với passTurnFirebase (luôn chuyển lượt), hàm này tôn trọng rule
-// "tung được 6 thì được tung tiếp": nếu dice là 6 (isSecondChance === true)
-// nhưng vẫn không có nước đi nào, người chơi giữ lượt và chỉ tung lại,
-// không bị chuyển sang người kế tiếp.
+// ─── xử lý khi tung xúc xắc xong nhưng KHÔNG có nước đi hợp lệ ───────────────
+// Tôn trọng rule "tung được 6 thì được tung tiếp": nếu là 6 mà vẫn không có
+// nước đi, người chơi giữ lượt và tung lại; ngược lại chuyển lượt.
 export async function handleNoMoves(roomId, role) {
-    const snap = await get(ref(db, `rooms/${roomId}/ludo`));
-    const ludo = snap.val();
-    if (!ludo || ludo.currentTurn !== role || ludo.phase !== "move") return;
-
-    // Authoritative re-check: the caller (UI auto-pass) may have been working
-    // from a slightly stale snapshot. If the CURRENT board state actually has a
-    // legal move, don't auto-pass — let the player play it.
-    const pd = ludo.playerData[role];
-    const freshMoves = calcAvailableMoves(pd.pawns, ludo.dice, pd.color, ludo.cachePath);
-    if (freshMoves.length > 0) return;
-
-    const dice = ludo.dice;
-    const updates = { dice: [], phase: "roll" };
-
-    if (shouldPassTurn(dice)) {
-        // Không phải 6 (hoặc không double-six) -> hết nước đi thì chuyển lượt
-        const playerSlots = Object.keys(ludo.playerData);
-        const curIdx = playerSlots.indexOf(role);
-        const nextIdx = (curIdx + 1) % playerSlots.length;
-        updates.currentTurn = playerSlots[nextIdx];
-    }
-    // Nếu là 6 (isSecondChance === true) -> giữ nguyên currentTurn,
-    // chỉ reset dice + phase để người đó tung lại
-
-    await update(ref(db, `rooms/${roomId}/ludo`), updates);
+    await ludoTx(roomId, (ludo) => {
+        if (ludo.roundOver || ludo.currentTurn !== role || ludo.phase !== "move") return;
+        const pd = ludo.playerData?.[role];
+        const dice = ludo.dice || [];
+        if (!pd || dice.length === 0) return;
+        // Bàn cờ mới nhất có nước đi → không bỏ lượt
+        if (calcAvailableMoves(pd.pawns, dice, pd.color, buildOccupancy(ludo.playerData)).length > 0) return;
+        toRollPhase(ludo, role, shouldPassTurn(dice));
+        return ludo;
+    });
 }
 
+/**
+ * Bỏ lượt người đang treo (mất kết nối / AFK). Bất kỳ client nào cũng có thể
+ * gọi; `expectedSeq` đảm bảo chỉ bỏ đúng lượt đã hết giờ, và nhiều client gọi
+ * cùng lúc thì chỉ một lần có hiệu lực.
+ */
+export async function skipStalledTurn(roomId, expectedSeq) {
+    await ludoTx(roomId, (ludo) => {
+        if (ludo.roundOver || (ludo.turnSeq || 0) !== expectedSeq) return;
+        toRollPhase(ludo, ludo.currentTurn, true);
+        return ludo;
+    });
+}
+
+/**
+ * Chơi lại: chỉ bắt đầu ván mới khi TẤT CẢ người chơi còn online đã bấm.
+ * (Bản cũ cộng thừa 1 → một người bấm là cả phòng bị kéo vào ván mới.)
+ */
 export async function requestLudoRematch(roomId, role) {
-    await update(ref(db, `rooms/${roomId}/ludo/rematch`), { [role]: true });
+    await runTransaction(ref(db, `rooms/${roomId}`), (room) => {
+        if (room === null) return null;
+        const ludo = room.ludo;
+        if (!ludo?.roundOver) return;
+        ludo.rematch = { ...(ludo.rematch || {}), [role]: true };
 
-    const snap = await get(ref(db, `rooms/${roomId}`));
-    const room = snap.val();
-    const playerCount = Object.keys(room.players || {}).length;
-    const rematchCount = Object.keys(room.ludo?.rematch || {}).length + 1;
-
-    if (rematchCount >= playerCount) {
-        await startLudoGame(roomId);
-    }
+        const online = Object.entries(room.players || {})
+            .filter(([, p]) => p?.online !== false)
+            .map(([slot]) => slot);
+        const allReady = online.length >= 2 && online.every(slot => ludo.rematch[slot]);
+        if (allReady) {
+            const players = Object.fromEntries(online.map(slot => [slot, room.players[slot]]));
+            room.ludo = buildInitialLudo(players);
+            room.status = "playing";
+        }
+        return room;
+    });
 }

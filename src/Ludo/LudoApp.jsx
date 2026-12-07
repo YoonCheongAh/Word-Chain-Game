@@ -5,6 +5,7 @@ import { playSound, setMuted } from "./Ludosound";
 import {
     startLudoGame, rollDiceFirebase, movePawn, requestLudoRematch, rejoinLudo,
     POINTS, PATH, calcAvailableMoves, shouldPassTurn, handleNoMoves,
+    buildOccupancy, skipStalledTurn,
 } from "./ludoService";
 import { ref, onValue, onDisconnect, update } from "firebase/database";
 import { db } from "../firebase";
@@ -27,6 +28,12 @@ const COLOR_HEX = { r: "#ff4d4d", g: "#22c55e", y: "#facc15", b: "#3b82f6" };
 const COLOR_LABELS = { r: "Đỏ", g: "Xanh lá", y: "Vàng", b: "Xanh dương" };
 const PLAYER_SLOTS = ["player1", "player2", "player3", "player4"];
 const MEDALS = ["🥇", "🥈", "🥉", "4️⃣"];
+
+/* Hết giờ lượt: người đang tới lượt mà mất kết nối / AFK thì tự bỏ lượt,
+ * để cả phòng không bị kẹt chờ mãi. */
+const TURN_LIMIT_S = 45;
+const OFFLINE_LIMIT_S = 10;
+const SHOW_COUNTDOWN_BELOW_S = 15;
 
 /* ── Reconnect sau khi F5: lưu session phòng vào localStorage ── */
 const LUDO_SESSION_KEY = "ludo_session_v1";
@@ -62,6 +69,13 @@ function clearLudoSession() {
 
 /* ─── STYLES ──────────────────────────────────────────── */
 const STYLES = `
+  .ludo-turn-offline { color: #f87171; font-size: 11px; font-weight: 600; }
+  .ludo-turn-timer {
+    font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 700;
+    padding: 2px 8px; border-radius: 6px; background: rgba(255,255,255,.06); color: #fbbf24;
+  }
+  .ludo-turn-timer.urgent { color: #f87171; animation: ludoTimerPulse .5s ease-in-out infinite alternate; }
+  @keyframes ludoTimerPulse { to { transform: scale(1.12); } }
   @import url('https://fonts.googleapis.com/css2?family=Nunito:wght@400;600;700;800;900&family=Fredoka:wght@500;600;700&family=JetBrains+Mono:wght@400;600&display=swap');
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   :root {
@@ -459,7 +473,10 @@ export default function LudoApp() {
     const isMyTurn = currentTurn === myRole;
     const phase = ludo?.phase;
     const dice = ludo?.dice ?? [];
-    const cachePath = ludo?.cachePath ?? {};
+    // Dựng từ vị trí quân thật — không dùng ludo.cachePath (bản sao có thể lệch)
+    const cachePath = buildOccupancy(ludo?.playerData);
+    const turnSeq = ludo?.turnSeq ?? 0;
+    const curOnline = players?.[currentTurn]?.online !== false;
 
     const availableMoves = (() => {
         if (!ludo || !myPD || !isMyTurn || phase !== "move" || dice.length === 0) return [];
@@ -687,10 +704,38 @@ export default function LudoApp() {
 
     /* Sound: win */
     useEffect(() => {
-        if (!ludo?.roundOver || prevRoundOver.current) return;
+        if (!ludo?.roundOver) {
+            prevRoundOver.current = false; // ván mới → lần thắng sau vẫn có âm thanh
+            return;
+        }
+        if (prevRoundOver.current) return;
         prevRoundOver.current = true;
         playSound("win");
     }, [ludo?.roundOver]);
+
+    /* Đồng hồ lượt: mọi client cùng đếm; hết giờ thì gọi skipStalledTurn với
+     * turnSeq hiện tại — transaction đảm bảo chỉ bỏ lượt đúng một lần. Đếm lại
+     * từ đầu mỗi khi có thao tác (turnSeq đổi) hoặc trạng thái online đổi. */
+    const [turnLeft, setTurnLeft] = useState(null);
+    const hasLudo = !!ludo;
+    const roundOver = !!ludo?.roundOver;
+    useEffect(() => {
+        if (screen !== "game" || !hasLudo || roundOver || !currentTurn) return;
+        const limit = curOnline ? TURN_LIMIT_S : OFFLINE_LIMIT_S;
+        const started = Date.now();
+        let fired = false;
+        const tick = () => {
+            const left = Math.max(0, limit - Math.floor((Date.now() - started) / 1000));
+            setTurnLeft(left);
+            if (left === 0 && !fired) {
+                fired = true;
+                skipStalledTurn(roomId, turnSeq).catch(() => { });
+            }
+        };
+        const first = setTimeout(tick, 0);
+        const iv = setInterval(tick, 1000);
+        return () => { clearTimeout(first); clearInterval(iv); setTurnLeft(null); };
+    }, [screen, hasLudo, roundOver, currentTurn, turnSeq, curOnline, roomId]);
 
     /* ─── Position → pixel ─────────────────────────────────────
      * Board is a 15×15 grid (600px base → 40px per cell).
@@ -803,9 +848,9 @@ export default function LudoApp() {
             const prevArr = pdPrev[role]?.pawns;
             if (!prevArr) continue;
             for (const pawn of pdNew[role].pawns) {
-                if (pawn.complete) continue;
+                // quân vừa về đích vẫn được animate (chỉ bỏ quân đã về từ trước)
                 const prevPawn = prevArr.find(p => p.id === pawn.id);
-                if (!prevPawn || prevPawn.position === pawn.position) continue;
+                if (!prevPawn || prevPawn.complete || prevPawn.position === pawn.position) continue;
                 const steps = getMoveSteps(prevPawn.position, pawn.position, pawn.color, prevPawn.active);
                 if (steps) {
                     return { pawnKey: `${role}-${pawn.id}`, steps };
@@ -883,6 +928,11 @@ export default function LudoApp() {
         startMoveAnimation(pawnKey, steps, async () => {
             try {
                 const result = await movePawn(roomId, myRole, move);
+                if (!result) {
+                    // server từ chối (hết giờ lượt / trạng thái đã đổi) → trả quân về chỗ cũ
+                    setAnimOverride(null);
+                    return;
+                }
                 // Feedback driven by the AUTHORITATIVE outcome, not the
                 // client-side captureId (which can be stale and miss the
                 // capture, or claim one that didn't happen on the board).
@@ -1130,6 +1180,7 @@ export default function LudoApp() {
         const winnerName = players?.[ludo.winner]?.name ?? "???";
         const myRematch = ludo.rematch?.[myRole];
         const rematchCnt = Object.keys(ludo.rematch || {}).length;
+        const onlineCnt = Object.values(players || {}).filter(p => p?.online !== false).length;
         return (
             <div className="ludo-app">
                 {dissolved && <DissolvedOverlay />}
@@ -1164,7 +1215,7 @@ export default function LudoApp() {
                             {myRematch ? "Đã sẵn sàng ✓" : "Chơi lại"}
                         </button>
                         <button className="ludo-btn ludo-btn-danger" onClick={handleLeave}>Về trang chủ</button>
-                        {myRematch && <p className="ludo-rematch-hint">{rematchCnt}/{playerCount} người sẵn sàng...</p>}
+                        {myRematch && <p className="ludo-rematch-hint">{rematchCnt}/{onlineCnt} người sẵn sàng...</p>}
                     </div>
                 </div>
             </div>
@@ -1240,7 +1291,11 @@ export default function LudoApp() {
                     <div className="ludo-turn-dot" style={{ background: COLOR_HEX[curColor], "--turn-c": COLOR_HEX[curColor] }} />
                     <div className="ludo-turn-name">
                         {isMyTurn ? "✨ Lượt của bạn!" : `Lượt: ${curName}`}
+                        {!curOnline && <span className="ludo-turn-offline"> · mất kết nối</span>}
                     </div>
+                    {turnLeft != null && (turnLeft <= SHOW_COUNTDOWN_BELOW_S || !curOnline) && (
+                        <div className={`ludo-turn-timer${turnLeft <= 5 ? " urgent" : ""}`}>⏱ {turnLeft}s</div>
+                    )}
                     <div className="ludo-turn-phase">
                         {phase === "roll" ? "🎲 tung xúc xắc" : phase === "move" ? "♟ chọn quân" : "..."}
                     </div>
