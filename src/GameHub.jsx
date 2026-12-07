@@ -1,13 +1,28 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, lazy, Suspense } from "react";
 import { useAuth } from "./auth/AuthContext";
 import SettingsPanel from "./auth/SettingsPanel";
 import UserAvatar from "./components/UserAvatar";
-import App from "./WordChain/App";
-import WordleApp from "./Wordle/wordleapp";
-import LudoApp from "./Ludo/LudoApp";
-import CaroApp from "./Caro/CaroApp";
-import ExplodingKitten from "./ExplodingKitten/ExplodingKitten";
-import ScribbleApp from "./Scribble/ScribbleApp";
+
+/* Mỗi game là một chunk riêng — chỉ tải khi người chơi mở game đó */
+const GAME_LOADERS = {
+  wordchain: () => import("./WordChain/App"),
+  wordle: () => import("./Wordle/wordleapp"),
+  ludo: () => import("./Ludo/LudoApp"),
+  caro: () => import("./Caro/CaroApp"),
+  explodingkitten: () => import("./ExplodingKitten/ExplodingKitten"),
+  scribble: () => import("./Scribble/ScribbleApp"),
+};
+const App = lazy(GAME_LOADERS.wordchain);
+const WordleApp = lazy(GAME_LOADERS.wordle);
+const LudoApp = lazy(GAME_LOADERS.ludo);
+const CaroApp = lazy(GAME_LOADERS.caro);
+const ExplodingKitten = lazy(GAME_LOADERS.explodingkitten);
+const ScribbleApp = lazy(GAME_LOADERS.scribble);
+
+/* Tải trước chunk khi hover/focus card để bấm vào gần như mở ngay */
+function preloadGame(id) {
+  GAME_LOADERS[id]?.().catch(() => {});
+}
 
 /* ─────────────────────────────────────────────
    STYLES
@@ -84,6 +99,41 @@ const HUB_STYLES = `
     0%, 100% { opacity: 0.7; transform: scale(1); }
     50%       { opacity: 1;   transform: scale(1.1); }
   }
+
+  /* ── Game chunk loading ── */
+  .gh-loading {
+    min-height: 60vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 18px;
+  }
+  .gh-loading-bar {
+    width: 220px;
+    height: 8px;
+    border: 1px solid var(--border-hover);
+    border-radius: 2px;
+    overflow: hidden;
+    background: var(--card-bg);
+  }
+  .gh-loading-fill {
+    width: 40%;
+    height: 100%;
+    animation: ghLoad 1s ease-in-out infinite;
+  }
+  .gh-loading-text {
+    font-family: 'Press Start 2P', cursive;
+    font-size: 11px;
+    color: var(--muted);
+    letter-spacing: 2px;
+    animation: ghBlink 1s steps(2) infinite;
+  }
+  @keyframes ghLoad {
+    0%   { transform: translateX(-100%); }
+    100% { transform: translateX(250%); }
+  }
+  @keyframes ghBlink { 50% { opacity: 0.3; } }
 
   /* ── Hub content ── */
   .gh-content {
@@ -949,6 +999,9 @@ function GameCard({ game, onPlay }) {
       className="gh-card available"
       style={{ "--card-accent": game.accent }}
       onClick={() => onPlay(game.id)}
+      onMouseEnter={() => preloadGame(game.id)}
+      onFocus={() => preloadGame(game.id)}
+      onTouchStart={() => preloadGame(game.id)}
       role="button"
       tabIndex={0}
       onKeyDown={(e) => e.key === "Enter" && onPlay(game.id)}
@@ -1021,6 +1074,20 @@ function Marquee() {
 }
 
 /* ─────────────────────────────────────────────
+   LOADING (khi đang tải chunk game)
+───────────────────────────────────────────── */
+function GameLoading({ accent }) {
+  return (
+    <div className="gh-loading">
+      <div className="gh-loading-bar">
+        <div className="gh-loading-fill" style={{ background: accent, boxShadow: `0 0 12px ${accent}` }} />
+      </div>
+      <div className="gh-loading-text">LOADING...</div>
+    </div>
+  );
+}
+
+/* ─────────────────────────────────────────────
    GAME HUB
 ───────────────────────────────────────────── */
 export default function GameHub() {
@@ -1069,7 +1136,9 @@ export default function GameHub() {
           />
         </div>
         <div className="gh-game-body">
-          <GameComponent />
+          <Suspense fallback={<GameLoading accent={accent} />}>
+            <GameComponent />
+          </Suspense>
         </div>
       </div>
     );
