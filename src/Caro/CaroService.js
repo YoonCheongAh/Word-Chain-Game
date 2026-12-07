@@ -1,4 +1,4 @@
-import { db } from "../firebase";
+import { db, requireUid } from "../firebase";
 import { ref, set, get, update } from "firebase/database";
 
 export const BOARD_SIZE = 19;
@@ -69,9 +69,11 @@ function genRoomId() {
 }
 
 export async function createCaroRoom(hostName, mode, opts = {}) {
+  const uid = requireUid();
   const roomId = genRoomId();
   await set(ref(db, `rooms/${roomId}`), {
     status: "waiting",
+    members: { [uid]: true },
     gameType: "caro",
     players: {
       player1: { name: hostName, avatar: opts.avatar || "", score: 0, online: true },
@@ -83,6 +85,7 @@ export async function createCaroRoom(hostName, mode, opts = {}) {
 }
 
 export async function joinCaroRoom(roomId, playerName, opts = {}) {
+  const uid = requireUid();
   const snap = await get(ref(db, `rooms/${roomId}`));
   if (!snap.exists()) throw new Error("Phòng không tồn tại!");
 
@@ -95,6 +98,7 @@ export async function joinCaroRoom(roomId, playerName, opts = {}) {
   if (Object.keys(players).length >= 2) throw new Error("Phòng đã đầy (2/2)!");
 
   await update(ref(db, `rooms/${roomId}`), {
+    [`members/${uid}`]: true,
     "players/player2": { name: playerName, avatar: opts.avatar || "", score: 0, online: true },
     status: "ready",
   });

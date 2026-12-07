@@ -16,3 +16,11 @@ const app = initializeApp(firebaseConfig);
 export const db = getDatabase(app);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
+
+/** uid của phiên hiện tại (ẩn danh hoặc Google). Security Rules dùng uid này
+ *  trong rooms/{id}/members để chỉ người trong phòng mới được ghi. */
+export function requireUid() {
+  const uid = auth.currentUser?.uid;
+  if (!uid) throw new Error("Đang kết nối máy chủ, thử lại sau giây lát!");
+  return uid;
+}

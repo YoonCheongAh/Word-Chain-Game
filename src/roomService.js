@@ -1,4 +1,4 @@
-import { db } from "./firebase";
+import { db, requireUid } from "./firebase";
 import { ref, set, get, update, onValue, remove, onDisconnect } from "firebase/database";
 
 function genRoomId() {
@@ -7,10 +7,12 @@ function genRoomId() {
 }
 
 export async function createRoom(hostName, opts = {}) {
+  const uid = requireUid();
   const roomId = genRoomId();
   const avatar = opts.avatar || "";
   await set(ref(db, `rooms/${roomId}`), {
     status: "waiting",
+    members: { [uid]: true },
     players: {
       player1: { name: hostName, avatar, lives: 3, online: true, rematch: false },
     },
@@ -25,6 +27,7 @@ export async function createRoom(hostName, opts = {}) {
 }
 
 export async function joinRoom(roomId, playerName, opts = {}) {
+  const uid = requireUid();
   const snap = await get(ref(db, `rooms/${roomId}`));
   if (!snap.exists()) throw new Error("Phòng không tồn tại!");
 
@@ -41,6 +44,7 @@ export async function joinRoom(roomId, playerName, opts = {}) {
   const avatar = opts.avatar || "";
 
   const updates = {};
+  updates[`members/${uid}`] = true;
   updates[`players/${nextSlot}/name`] = playerName;
   updates[`players/${nextSlot}/avatar`] = avatar;
   updates[`players/${nextSlot}/lives`] = 3;
