@@ -4,6 +4,7 @@ import { useState, useEffect, useRef, useCallback, memo } from 'react';
 import { ref, onValue, update, onDisconnect } from 'firebase/database';
 import { db } from '../firebase';
 import { createRoom, joinRoom, listenRoom, rejoinRoom } from '../roomService';
+import { readInviteRoom, useRoomUrlSync, copyInviteLink } from "../router";
 import { useAuth } from '../auth/AuthContext';
 import UserAvatar from '../components/UserAvatar';
 import { SoundManager } from './ExplodingKittenSound';
@@ -99,8 +100,9 @@ export default function ExplodingKitten() {
     }
     return '';
   });
-  const [inputRoomId, setInputRoomId] = useState('');
+  const [inputRoomId, setInputRoomId] = useState(readInviteRoom);
   const [roomId, setRoomId] = useState('');
+  useRoomUrlSync(roomId);
   const [myRole, setMyRole] = useState('');
   const [roomData, setRoomData] = useState(null);
   const [err, setErr] = useState('');
@@ -501,7 +503,7 @@ function RoomScreen({ roomData, roomId, myRole, onStart, onBack }) {
   const playerCount = Object.keys(players).length;
 
   const copyCode = useCallback(() => {
-    navigator.clipboard?.writeText(roomId).catch(() => { });
+    copyInviteLink(roomId);
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
   }, [roomId]);
@@ -516,8 +518,8 @@ function RoomScreen({ roomData, roomId, myRole, onStart, onBack }) {
         </div>
         <div className="ek-room-code-card">
           <p className="ek-room-eyebrow">Share Code with Friends</p>
-          <div className="ek-room-code-display-large" onClick={copyCode} title="Click to copy">{roomId}</div>
-          <p className="ek-code-sub">{copied ? '✓ Copied to clipboard!' : 'Click to copy the room code'}</p>
+          <div className="ek-room-code-display-large" onClick={copyCode} title="Click to copy invite link">{roomId}</div>
+          <p className="ek-code-sub">{copied ? '✓ Invite link copied!' : 'Click to copy the invite link'}</p>
         </div>
         <div className="ek-players-section">
           <div className="ek-players-header">
@@ -566,7 +568,7 @@ function RoomScreen({ roomData, roomId, myRole, onStart, onBack }) {
           )}
         </div>
       </div>
-      {copied && <div className="ek-copied-toast">✓ Copied to clipboard!</div>}
+      {copied && <div className="ek-copied-toast">✓ Invite link copied!</div>}
     </div>
   );
 }

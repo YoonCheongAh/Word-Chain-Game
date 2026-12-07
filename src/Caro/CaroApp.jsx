@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from "react";
+import { readInviteRoom, useRoomUrlSync, copyInviteLink } from "../router";
 import {
     createCaroRoom, joinCaroRoom, startCaroGame, makeMove,
     requestCaroRematch, setCaroPlayerOnline, requestUndo, respondUndo,
@@ -318,8 +319,9 @@ export default function CaroApp() {
     const { displayName, avatar, isGoogle } = useAuth();
     const [screen, setScreen] = useState("lobby");
     const [name, setName] = useState("");
-    const [inputRoom, setInputRoom] = useState("");
+    const [inputRoom, setInputRoom] = useState(readInviteRoom);
     const [roomId, setRoomId] = useState("");
+    useRoomUrlSync(roomId);
     const [myRole, setMyRole] = useState("");
     const [roomData, setRoomData] = useState(null);
     const [mode, setMode] = useState(MODE_FREE);
@@ -522,7 +524,7 @@ export default function CaroApp() {
     }
 
     function handleCopy() {
-        navigator.clipboard?.writeText(roomId).catch(() => { });
+        copyInviteLink(roomId);
         setCopiedToast(true);
         setTimeout(() => setCopiedToast(false), 1800);
     }
@@ -646,7 +648,7 @@ export default function CaroApp() {
                 <div className="room-code-wrap">
                     <div className="room-code" onClick={handleCopy}>{roomId}</div>
                 </div>
-                <div className="room-hint">nhấn để copy · {playerCount}/2 người</div>
+                <div className="room-hint">nhấn để copy link mời · {playerCount}/2 người</div>
 
                 <div className={`mode-badge ${roomMode === MODE_BLOCK ? "mode-badge-block" : "mode-badge-free"}`}>
                     {roomMode === MODE_BLOCK ? "Chặn 2 Đầu" : "Tự Do"} · thắng 5 liên tiếp · ⏱ {TURN_SECONDS}s/lượt
@@ -684,7 +686,7 @@ export default function CaroApp() {
                 }
                 <button className="c-btn c-btn-danger" onClick={handleLeave}>Thoát phòng</button>
             </div>
-            {copiedToast && <div className="toast">✓ Đã copy mã phòng!</div>}
+            {copiedToast && <div className="toast">✓ Đã copy link mời!</div>}
         </div>
     );
 

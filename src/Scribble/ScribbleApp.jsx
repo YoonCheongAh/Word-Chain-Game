@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import { ref, onValue, onDisconnect, update } from "firebase/database";
 import { db } from "../firebase";
 import { createRoom, joinRoom, listenRoom, rejoinRoom, setPlayerOnline } from "../roomService";
+import { readInviteRoom, useRoomUrlSync, copyInviteLink } from "../router";
 import { useAuth } from "../auth/AuthContext";
 import UserAvatar from "../components/UserAvatar";
 import DrawingToolbar from "./DrawingToolbar";
@@ -1435,6 +1436,7 @@ export default function ScribbleApp() {
   const { displayName, avatar } = useAuth();
   const [name, setName] = useState("");
   const [roomId, setRoomId] = useState("");
+  useRoomUrlSync(roomId);
   const [mySlot, setMySlot] = useState("");
   const [roomData, setRoomData] = useState(null);
   const [game, setGame] = useState(null);
@@ -1442,8 +1444,8 @@ export default function ScribbleApp() {
   const [chat, setChat] = useState([]);
   const [error, setError] = useState("");
   const [toast, setToast] = useState("");
-  const [joinOpen, setJoinOpen] = useState(false);
-  const [joinCode, setJoinCode] = useState("");
+  const [joinOpen, setJoinOpen] = useState(() => !!readInviteRoom());
+  const [joinCode, setJoinCode] = useState(readInviteRoom);
   const [optsOpen, setOptsOpen] = useState(false);
   const [step, setStep] = useState(4);
   const [pendingJoin, setPendingJoin] = useState(true);
@@ -1790,11 +1792,12 @@ export default function ScribbleApp() {
     setError(""); setPendingJoin(false);
   }
 
-  function handleCopy(text) {
-    navigator.clipboard?.writeText(text).catch(() => { });
+  function handleCopyInvite(id) {
+    copyInviteLink(id);
     playSfx("click");
-    showToast("✓ Đã copy!");
+    showToast("✓ Đã copy link mời!");
   }
+
 
   async function handleChoose(choice) {
     playSfx("selectWord");
@@ -1968,7 +1971,7 @@ export default function ScribbleApp() {
             <div className="sb-card">
               <div className="sb-card-head">
                 <span>{STEPPER[cur]}</span>
-                <button className="sb-code-big" onClick={() => handleCopy(roomId)} title="Copy mã phòng">#{roomId}</button>
+                <button className="sb-code-big" onClick={() => handleCopyInvite(roomId)} title="Copy link mời">#{roomId}</button>
               </div>
 
               {cur === 0 && (
@@ -2075,7 +2078,7 @@ export default function ScribbleApp() {
           <div className="sb-room-bottom">
             <div className="sb-leave-btns">
               <button className="sb-btn" onClick={exitToLanding}>← Rời phòng</button>
-              <button className="sb-btn" onClick={() => handleCopy(roomId)}>🔗 Copy mã phòng</button>
+              <button className="sb-btn" onClick={() => handleCopyInvite(roomId)}>🔗 Copy link mời</button>
             </div>
             {isHost ? (
               <button

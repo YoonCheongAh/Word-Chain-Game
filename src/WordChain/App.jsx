@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from "react";
 import { ref, onValue, update, onDisconnect } from "firebase/database";
 import { db } from "../firebase";
 import { createRoom, joinRoom, listenRoom, setPlayerOnline } from "../roomService";
+import { readInviteRoom, useRoomUrlSync, copyInviteLink } from "../router";
 import { startGame, submitWord, loseLife, isValidWord, timeoutTurn, requestRematch } from "./gameService";
 import { useAuth } from "../auth/AuthContext";
 import UserAvatar from "../components/UserAvatar";
@@ -307,8 +308,9 @@ export default function App() {
   const { displayName, avatar, isGoogle } = useAuth();
   const [screen, setScreen] = useState("lobby");
   const [name, setName] = useState("");
-  const [inputRoomId, setInputRoomId] = useState("");
+  const [inputRoomId, setInputRoomId] = useState(readInviteRoom);
   const [roomId, setRoomId] = useState("");
+  useRoomUrlSync(roomId);
   const [myRole, setMyRole] = useState("");
   const [roomData, setRoomData] = useState(null);
   const [wordInput, setWordInput] = useState("");
@@ -507,7 +509,7 @@ export default function App() {
   }
 
   function handleCopyCode() {
-    navigator.clipboard?.writeText(roomId).catch(() => {});
+    copyInviteLink(roomId);
     setCopiedToast(true);
     setTimeout(() => setCopiedToast(false), 1800);
   }
@@ -583,10 +585,10 @@ export default function App() {
         <div className="card-label">Mã phòng — gửi cho bạn bè</div>
 
         <div className="room-code" onClick={handleCopyCode}
-          style={{ cursor: "pointer" }} title="Click để copy">
+          style={{ cursor: "pointer" }} title="Click để copy link mời">
           {roomId}
         </div>
-        <div className="room-code-hint">click vào mã để copy · {playerCount}/4 người</div>
+        <div className="room-code-hint">click vào mã để copy link mời · {playerCount}/4 người</div>
 
         <hr className="divider" />
 
@@ -628,7 +630,7 @@ export default function App() {
         )}
       </div>
 
-      {copiedToast && <div className="copied-toast">✓ Đã copy mã phòng!</div>}
+      {copiedToast && <div className="copied-toast">✓ Đã copy link mời!</div>}
     </div>
   );
 

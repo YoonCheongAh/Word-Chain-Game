@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { createRoom, joinRoom, listenRoom, setPlayerOnline } from "../roomService";
+import { readInviteRoom, useRoomUrlSync, copyInviteLink } from "../router";
 import { playSound, setMuted } from "./Ludosound";
 import {
     startLudoGame, rollDiceFirebase, movePawn, requestLudoRematch, rejoinLudo,
@@ -406,8 +407,9 @@ export default function LudoApp() {
     const { displayName, avatar, isGoogle } = useAuth();
     const [screen, setScreen] = useState("lobby");
     const [name, setName] = useState("");
-    const [inputRoomId, setInputRoomId] = useState("");
+    const [inputRoomId, setInputRoomId] = useState(readInviteRoom);
     const [roomId, setRoomId] = useState("");
+    useRoomUrlSync(roomId);
     const [myRole, setMyRole] = useState("");
     const [roomData, setRoomData] = useState(null);
     const [error, setError] = useState("");
@@ -939,7 +941,7 @@ export default function LudoApp() {
     }
 
     function handleCopy() {
-        navigator.clipboard?.writeText(roomId).catch(() => { });
+        copyInviteLink(roomId);
         setCopiedToast(true);
         setTimeout(() => setCopiedToast(false), 1800);
     }
@@ -1075,7 +1077,7 @@ export default function LudoApp() {
                 <div className="ludo-room-code-wrap">
                     <div className="ludo-room-code" onClick={handleCopy}>{roomId}</div>
                 </div>
-                <div className="ludo-room-hint">nhấn để copy · {playerCount}/4 người</div>
+                <div className="ludo-room-hint">nhấn để copy link mời · {playerCount}/4 người</div>
 
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", margin: "10px 0 14px", padding: "10px 12px", background: "rgba(10,14,26,.5)", borderRadius: 12 }}>
                     {["r", "g", "y", "b"].map((c, i) => (
@@ -1115,7 +1117,7 @@ export default function LudoApp() {
                 }
                 <button className="ludo-btn ludo-btn-danger" onClick={handleLeave}>Thoát phòng</button>
             </div>
-            {copiedToast && <div className="ludo-toast">✓ Đã copy mã phòng!</div>}
+            {copiedToast && <div className="ludo-toast">✓ Đã copy link mời!</div>}
         </div>
     );
 

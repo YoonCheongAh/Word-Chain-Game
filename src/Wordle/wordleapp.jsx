@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { animate, stagger } from "animejs";
 import { createRoom, joinRoom, listenRoom, setPlayerOnline } from "../roomService";
+import { readInviteRoom, useRoomUrlSync, copyInviteLink } from "../router";
 import { startWordleGame, submitGuess, checkGuess, isGuessValid, requestWordleRematch, handleWordTimeout, WORD_TIME_MS, MAX_SCORE_PER_WORD, MAX_GUESSES } from "./wordleService";
 import { ref, onValue, onDisconnect, update } from "firebase/database";
 import { db } from "../firebase";
@@ -430,8 +431,9 @@ export default function WordleApp() {
   const { displayName, avatar, isGoogle } = useAuth();
   const [screen, setScreen]           = useState("lobby");
   const [name, setName]               = useState("");
-  const [inputRoomId, setInputRoomId] = useState("");
+  const [inputRoomId, setInputRoomId] = useState(readInviteRoom);
   const [roomId, setRoomId]           = useState("");
+  useRoomUrlSync(roomId);
   const [myRole, setMyRole]           = useState("");
   const [roomData, setRoomData]       = useState(null);
   const [currentInput, setCurrentInput] = useState("");
@@ -903,7 +905,7 @@ export default function WordleApp() {
 
   function handleCopy() {
     playSfx("copy");
-    navigator.clipboard?.writeText(roomId).catch(() => {});
+    copyInviteLink(roomId);
     setCopiedToast(true);
     setTimeout(() => setCopiedToast(false), 1800);
   }
@@ -1040,7 +1042,7 @@ export default function WordleApp() {
           <div className="room-code" onClick={handleCopy}>{roomId}</div>
         </div>
         {/* CHANGED: /4 → /6 */}
-        <div className="room-hint">nhấn để copy · {playerCount}/6 người</div>
+        <div className="room-hint">nhấn để copy link mời · {playerCount}/6 người</div>
         <hr className="divider" />
         {PLAYER_SLOTS.map((slot, idx) => {
           const p    = players?.[slot];
@@ -1068,7 +1070,7 @@ export default function WordleApp() {
         }
         <button className="btn btn-danger" onClick={handleLeave}>Thoát phòng</button>
       </div>
-      {copiedToast && <div className="toast">✓ Đã copy mã phòng!</div>}
+      {copiedToast && <div className="toast">✓ Đã copy link mời!</div>}
     </div>
   );
 

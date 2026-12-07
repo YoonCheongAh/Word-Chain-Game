@@ -1,4 +1,5 @@
-import { useState, useEffect, lazy, Suspense } from "react";
+import { useState, useEffect, useRef, lazy, Suspense } from "react";
+import { usePathname, gameFromPath, gamePath, navigate } from "./router";
 import { useAuth } from "./auth/AuthContext";
 import SettingsPanel from "./auth/SettingsPanel";
 import UserAvatar from "./components/UserAvatar";
@@ -1091,20 +1092,37 @@ function GameLoading({ accent }) {
    GAME HUB
 ───────────────────────────────────────────── */
 export default function GameHub() {
-  const [activeGame, setActiveGame] = useState(loadActiveGame);
+  const pathname = usePathname();
+  const activeGame = gameFromPath(pathname);
   const [showSettings, setShowSettings] = useState(false);
   const { displayName, avatar, isGoogle, initializing } = useAuth();
 
-  const handlePlay = (id) => {
-    saveActiveGame(id);
-    setActiveGame(id);
-  };
+  /* Lần đầu vào trang:
+     - path lạ → về "/"
+     - đang ở "/" mà trước đó đang chơi dở (F5 / mở lại tab) → vào lại game đó */
+  useEffect(() => {
+    if (activeGame) return;
+    if (pathname !== "/") {
+      navigate("/", { replace: true });
+      return;
+    }
+    const saved = loadActiveGame();
+    if (saved) navigate(gamePath(saved), { replace: true });
+    // chỉ chạy một lần lúc mount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  const handleBackToHub = () => {
-    saveActiveGame(null);
-    clearGameSessionsFromHub();
-    setActiveGame(null);
-  };
+  /* Đồng bộ localStorage theo URL; rời game (nút Hub hoặc Back trình duyệt)
+     thì xoá session game giống như trước */
+  const prevGame = useRef(activeGame);
+  useEffect(() => {
+    saveActiveGame(activeGame);
+    if (prevGame.current && !activeGame) clearGameSessionsFromHub();
+    prevGame.current = activeGame;
+  }, [activeGame]);
+
+  const handlePlay = (id) => navigate(gamePath(id));
+  const handleBackToHub = () => navigate("/");
 
   /* Inject styles once */
   useEffect(() => {
