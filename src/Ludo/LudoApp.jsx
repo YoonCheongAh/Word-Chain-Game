@@ -965,7 +965,7 @@ export default function LudoApp() {
         setError("");
         playSound("click");
         try {
-            const slot = await joinRoom(inputRoomId.toUpperCase(), fieldName.trim(), { avatar });
+            const slot = await joinRoom(inputRoomId.toUpperCase(), fieldName.trim(), { avatar, maxPlayers: 4 });
             setRoomId(inputRoomId.toUpperCase()); setMyRole(slot); setScreen("room");
             saveLudoSession(inputRoomId.toUpperCase(), slot);
         } catch (e) { setError(e.message); }

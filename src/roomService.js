@@ -1,5 +1,5 @@
 import { db, requireUid } from "./firebase";
-import { ref, set, get, update, onValue, remove, onDisconnect } from "firebase/database";
+import { ref, set, get, update, onValue, remove, onDisconnect, runTransaction } from "firebase/database";
 
 function genRoomId() {
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -33,12 +33,16 @@ export async function joinRoom(roomId, playerName, opts = {}) {
 
   const room = snap.val();
   if (room.status === "playing") throw new Error("Game đang diễn ra!");
+  // Vào phòng đã kết thúc sẽ đổi status → "ready" và đá cả phòng khỏi màn hình kết quả
+  if (room.status === "finished") throw new Error("Ván vừa kết thúc, thử lại sau giây lát!");
   if (room.status === "dissolved") throw new Error("Phòng đã đóng!");
 
+  // Mỗi game có số người tối đa riêng (Ludo / Word Chain chỉ hỗ trợ 4)
+  const maxPlayers = Math.min(6, opts.maxPlayers || 6);
   const players = room.players || {};
-  const slots = ["player1", "player2", "player3", "player4","player5","player6"];
+  const slots = ["player1", "player2", "player3", "player4", "player5", "player6"].slice(0, maxPlayers);
   const taken = Object.keys(players);
-  if (taken.length >= 6) throw new Error("Phòng đã đầy (6/6)!");
+  if (taken.length >= maxPlayers) throw new Error(`Phòng đã đầy (${maxPlayers}/${maxPlayers})!`);
 
   const nextSlot = slots.find(s => !taken.includes(s));
   const avatar = opts.avatar || "";
@@ -103,4 +107,48 @@ export async function setPlayerOnline(roomId, playerRole, online) {
 
 export async function deleteRoom(roomId) {
   await remove(ref(db, `rooms/${roomId}`));
+}
+/* ─────────────────────────────────────────────
+   roomTx — chạy một thao tác game trong MỘT transaction trên cả phòng.
+   fn(room, commit): đọc `room` (trạng thái mới nhất), kiểm tra hợp lệ rồi gọi
+   commit({ "game/turn": ..., "players/p1/lives": ... }) với đường dẫn kiểu
+   update(). Không gọi commit → huỷ, không ghi gì. Trả về true nếu đã ghi.
+   Thay cho kiểu get() rồi update(): bấm 2 lần / 2 client cùng xử lý hết giờ
+   sẽ không còn ghi đè lên nhau.
+───────────────────────────────────────────── */
+function setPath(obj, path, value) {
+  const keys = path.split("/");
+  let cur = obj;
+  for (let i = 0; i < keys.length - 1; i++) {
+    if (cur[keys[i]] == null || typeof cur[keys[i]] !== "object") cur[keys[i]] = {};
+    cur = cur[keys[i]];
+  }
+  const last = keys[keys.length - 1];
+  if (value === null || value === undefined) delete cur[last];
+  else cur[last] = value;
+}
+
+export async function roomTx(roomId, fn) {
+  let committed = false;
+  try {
+    const res = await runTransaction(ref(db, `rooms/${roomId}`), (room) => {
+      committed = false;
+      if (room === null) return null; // chưa có cache → SDK lấy bản server rồi gọi lại
+      let updates = null;
+      fn(room, (u) => { updates = u; });
+      if (!updates) return; // huỷ
+      for (const [path, value] of Object.entries(updates)) setPath(room, path, value);
+      committed = true;
+      return room;
+    });
+    return res.committed && committed;
+  } catch (e) {
+    console.warn("[room] action failed:", e);
+    return false;
+  }
+}
+
+/** Các slot còn online (online !== false), đã sắp xếp */
+export function onlineSlots(players) {
+  return Object.keys(players || {}).filter(r => players[r]?.online !== false).sort();
 }
