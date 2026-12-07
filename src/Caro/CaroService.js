@@ -1,5 +1,8 @@
-import { db, requireUid } from "../firebase";
+import { db, requireUid, serverNow } from "../firebase";
+import { roomTx } from "../roomService";
 import { ref, set, get, update } from "firebase/database";
+
+export const TURN_SECONDS = 45;
 
 export const BOARD_SIZE = 19;
 export const WIN_COUNT  = 5;
@@ -86,50 +89,44 @@ export async function createCaroRoom(hostName, mode, opts = {}) {
 
 export async function joinCaroRoom(roomId, playerName, opts = {}) {
   const uid = requireUid();
-  const snap = await get(ref(db, `rooms/${roomId}`));
-  if (!snap.exists()) throw new Error("Phòng không tồn tại!");
-
-  const room = snap.val();
-  if (room.status === "playing")    throw new Error("Game đang diễn ra!");
-  if (room.status === "dissolved")  throw new Error("Phòng đã đóng!");
-  if (room.gameType !== "caro")     throw new Error("Phòng này không phải caro!");
-
-  const players = room.players || {};
-  if (Object.keys(players).length >= 2) throw new Error("Phòng đã đầy (2/2)!");
-
-  await update(ref(db, `rooms/${roomId}`), {
-    [`members/${uid}`]: true,
-    "players/player2": { name: playerName, avatar: opts.avatar || "", score: 0, online: true },
-    status: "ready",
+  // Transaction: 2 người cùng vào lúc phòng còn 1 chỗ → chỉ 1 người được ghế
+  // player2 (trước đây cả 2 cùng ghi đè, cả 2 đều tưởng mình là player2).
+  let error = "Phòng không tồn tại!";
+  const ok = await roomTx(roomId, (room, commit) => {
+    if (room.status === "playing") { error = "Game đang diễn ra!"; return; }
+    if (room.status === "dissolved") { error = "Phòng đã đóng!"; return; }
+    if (room.gameType !== "caro") { error = "Phòng này không phải caro!"; return; }
+    if (room.players?.player2) { error = "Phòng đã đầy (2/2)!"; return; }
+    commit({
+      [`members/${uid}`]: true,
+      "players/player2": { name: playerName, avatar: opts.avatar || "", score: 0, online: true },
+      status: "ready",
+    });
   });
-
+  if (!ok) throw new Error(error);
   return "player2";
 }
 
-export async function startCaroGame(roomId) {
-  const snap = await get(ref(db, `rooms/${roomId}`));
-  const room = snap.val();
-  const players = room.players || {};
-  const roles = Object.keys(players);
-
+function roundUpdates(room) {
+  const roles = Object.keys(room.players || {}).sort();
   const roundNumber = (room.caro?.roundNumber ?? 0) + 1;
   const swap = roundNumber % 2 === 0;
 
   const symbols = {};
   roles.forEach((r, i) => {
-    let base = i % 2 === 0 ? "X" : "O";
+    const base = i % 2 === 0 ? "X" : "O";
     symbols[r] = swap ? (base === "X" ? "O" : "X") : base;
   });
-
   const firstRole = roles.find(r => symbols[r] === "X") ?? roles[0];
 
-  await update(ref(db, `rooms/${roomId}`), {
+  return {
     status: "playing",
     "caro/board": emptyBoard(),
     "caro/currentTurn": firstRole,
     "caro/symbols": symbols,
     "caro/winner": null,
     "caro/winnerRole": null,
+    "caro/timeoutLoser": null, // trước đây không xoá → nhãn "hết giờ" dính sang các ván sau
     "caro/moveCount": 0,
     "caro/lastMove": null,
     "caro/moveHistory": [],
@@ -137,137 +134,155 @@ export async function startCaroGame(roomId) {
     "caro/rematch": null,
     "caro/undoRequest": null,
     "caro/roundNumber": roundNumber,
-    "caro/turnStartedAt": Date.now(),
+    "caro/turnStartedAt": serverNow(),
+  };
+}
+
+export async function startCaroGame(roomId) {
+  return roomTx(roomId, (room, commit) => {
+    if (room.status === "playing") return; // bấm 2 lần không mở 2 ván
+    if (Object.keys(room.players || {}).length < 2) return;
+    commit(roundUpdates(room));
   });
 }
 
+/*
+ * Mọi thao tác dưới đây chạy trong transaction (roomTx): đọc bàn cờ mới nhất,
+ * kiểm tra lượt, rồi ghi. Trước đây get() rồi update(): bấm nhanh 2 ô → quân
+ * thứ nhất biến mất; nước đi và hết giờ cùng lúc → cộng điểm 2 lần.
+ */
 export async function makeMove(roomId, playerRole, row, col) {
-  const snap = await get(ref(db, `rooms/${roomId}`));
-  const room = snap.val();
-  const caro = room.caro;
+  return roomTx(roomId, (room, commit) => {
+    const caro = room.caro;
+    if (room.status !== "playing" || !caro || caro.roundOver) return;
+    if (caro.currentTurn !== playerRole) return;
+    if (row < 0 || row >= BOARD_SIZE || col < 0 || col >= BOARD_SIZE) return;
 
-  if (!caro || caro.roundOver) return;
-  if (caro.currentTurn !== playerRole) return;
+    const idx = cellIdx(row, col);
+    const boardRaw = caro.board ?? [];
+    if (!isEmptyCell(boardRaw[idx])) return;
 
-  const idx = cellIdx(row, col);
-  const boardRaw = caro.board ?? [];
+    const symbol = caro.symbols[playerRole];
+    const newBoard = Array(BOARD_SIZE * BOARD_SIZE).fill(EMPTY);
+    for (let i = 0; i < newBoard.length; i++) {
+      if (!isEmptyCell(boardRaw[i])) newBoard[i] = boardRaw[i];
+    }
+    newBoard[idx] = symbol;
 
-  if (!isEmptyCell(boardRaw[idx])) return;
+    const won = checkWin(flatToGrid(newBoard), row, col, symbol, caro.mode ?? MODE_FREE);
+    const roles = Object.keys(room.players).sort();
+    const nextRole = roles[(roles.indexOf(playerRole) + 1) % roles.length];
+    const newHistory = [...(caro.moveHistory ?? []), { row, col, role: playerRole, symbol }];
+    const isDraw = !won && newBoard.every(v => !isEmptyCell(v));
 
-  const symbol = caro.symbols[playerRole];
+    const updates = {
+      "caro/board": newBoard,
+      "caro/lastMove": { row, col, role: playerRole },
+      "caro/moveCount": newHistory.length,
+      "caro/moveHistory": newHistory,
+      "caro/undoRequest": null, // xóa request cũ nếu có khi đi nước mới
+    };
+    if (won) {
+      updates["caro/winner"] = symbol;
+      updates["caro/winnerRole"] = playerRole;
+      updates["caro/roundOver"] = true;
+      updates[`players/${playerRole}/score`] = (room.players[playerRole]?.score ?? 0) + 1;
+    } else if (isDraw) {
+      updates["caro/winner"] = "draw";
+      updates["caro/roundOver"] = true;
+    } else {
+      updates["caro/currentTurn"] = nextRole;
+      updates["caro/turnStartedAt"] = serverNow();
+    }
+    commit(updates);
+  });
+}
 
-  const newBoard = Array(BOARD_SIZE * BOARD_SIZE).fill(EMPTY);
-  for (let i = 0; i < newBoard.length; i++) {
-    if (!isEmptyCell(boardRaw[i])) newBoard[i] = boardRaw[i];
-  }
-  newBoard[idx] = symbol;
-
-  const grid = flatToGrid(newBoard);
-  const mode = caro.mode ?? MODE_FREE;
-  const won = checkWin(grid, row, col, symbol, mode);
-
-  const roles = Object.keys(room.players);
-  const currentIdx = roles.indexOf(playerRole);
-  const nextRole = roles[(currentIdx + 1) % roles.length];
-  const moveEntry = { row, col, role: playerRole, symbol };
-  const newHistory = [...(caro.moveHistory ?? []), moveEntry];
-  const moveCount = newHistory.length;
-  const isDraw = !won && newBoard.every(v => !isEmptyCell(v));
-
-  const updates = {
-    "caro/board": newBoard,
-    "caro/lastMove": { row, col, role: playerRole },
-    "caro/moveCount": moveCount,
-    "caro/moveHistory": newHistory,
-    "caro/undoRequest": null, // xóa request cũ nếu có khi đi nước mới
-  };
-
-  if (won) {
-    updates["caro/winner"] = symbol;
-    updates["caro/winnerRole"] = playerRole;
-    updates["caro/roundOver"] = true;
-  } else if (isDraw) {
-    updates["caro/winner"] = "draw";
-    updates["caro/roundOver"] = true;
-  } else {
-    updates["caro/currentTurn"] = nextRole;
-    updates["caro/turnStartedAt"] = Date.now();
-  }
-
-  if (won) {
-    updates[`players/${playerRole}/score`] = (room.players[playerRole]?.score ?? 0) + 1;
-  }
-
-  await update(ref(db, `rooms/${roomId}`), updates);
+/**
+ * Hết giờ → người đang tới lượt thua ván. Bất kỳ client nào cũng gọi được (người
+ * kia rớt mạng thì client còn lại xử lý — trước đây chỉ người hết giờ tự xử, nên
+ * họ thoát là game đứng mãi). turnKey = turnStartedAt client đã thấy: chỉ xử lý
+ * đúng lượt đó, gọi trùng không cộng điểm 2 lần.
+ */
+export async function timeoutCaroTurn(roomId, loserRole, turnKey) {
+  return roomTx(roomId, (room, commit) => {
+    const caro = room.caro;
+    if (room.status !== "playing" || !caro || caro.roundOver) return;
+    if (caro.currentTurn !== loserRole || caro.turnStartedAt !== turnKey) return;
+    if (serverNow() - turnKey < (TURN_SECONDS - 1) * 1000) return; // chưa hết giờ thật
+    const winRole = Object.keys(room.players).find(r => r !== loserRole);
+    if (!winRole) return;
+    commit({
+      "caro/winner": caro.symbols?.[winRole] ?? "X",
+      "caro/winnerRole": winRole,
+      "caro/roundOver": true,
+      "caro/timeoutLoser": loserRole,
+      "caro/undoRequest": null,
+      [`players/${winRole}/score`]: (room.players[winRole]?.score ?? 0) + 1,
+    });
+  });
 }
 
 // ─── UNDO ─────────────────────────────────────────────────────────────────────
 
 // Người đang chờ (không phải lượt mình) gửi yêu cầu đi lại
 export async function requestUndo(roomId, playerRole) {
-  await update(ref(db, `rooms/${roomId}`), {
-    "caro/undoRequest": playerRole,
+  return roomTx(roomId, (room, commit) => {
+    const caro = room.caro;
+    if (!caro || caro.roundOver || caro.undoRequest || caro.currentTurn === playerRole) return;
+    if (!(caro.moveHistory ?? []).some(m => m.role === playerRole)) return;
+    commit({ "caro/undoRequest": playerRole });
   });
 }
 
 // Đối thủ phản hồi: accept=true thì xóa nước cuối của requester, trả lượt về
-export async function respondUndo(roomId, accept) {
-  if (!accept) {
-    await update(ref(db, `rooms/${roomId}`), { "caro/undoRequest": null });
-    return;
-  }
+export async function respondUndo(roomId, responderRole, accept) {
+  return roomTx(roomId, (room, commit) => {
+    const caro = room.caro;
+    const requester = caro?.undoRequest;
+    if (!caro || !requester || requester === responderRole) return;
+    // ván đã kết thúc (vd. vừa hết giờ) → chỉ xoá yêu cầu, không dựng lại bàn cờ
+    if (!accept || caro.roundOver) { commit({ "caro/undoRequest": null }); return; }
 
-  const snap = await get(ref(db, `rooms/${roomId}`));
-  const room = snap.val();
-  const caro = room.caro;
-  if (!caro || !caro.undoRequest) return;
+    const history = caro.moveHistory ?? [];
+    let removedIdx = -1;
+    for (let i = history.length - 1; i >= 0; i--) {
+      if (history[i].role === requester) { removedIdx = i; break; }
+    }
+    if (removedIdx === -1) { commit({ "caro/undoRequest": null }); return; }
 
-  const requester = caro.undoRequest;
-  const history = caro.moveHistory ?? [];
+    const newHistory = history.filter((_, i) => i !== removedIdx);
+    const newBoard = emptyBoard();
+    newHistory.forEach(({ row, col, symbol }) => { newBoard[cellIdx(row, col)] = symbol; });
+    const lastEntry = newHistory.length > 0 ? newHistory[newHistory.length - 1] : null;
 
-  // Tìm nước cuối cùng của requester và xóa đi
-  let removedIdx = -1;
-  for (let i = history.length - 1; i >= 0; i--) {
-    if (history[i].role === requester) { removedIdx = i; break; }
-  }
-  if (removedIdx === -1) {
-    await update(ref(db, `rooms/${roomId}`), { "caro/undoRequest": null });
-    return;
-  }
-
-  const newHistory = history.filter((_, i) => i !== removedIdx);
-
-  // Rebuild board từ history mới
-  const newBoard = emptyBoard();
-  newHistory.forEach(({ row, col, symbol }) => {
-    newBoard[cellIdx(row, col)] = symbol;
-  });
-
-  const lastEntry = newHistory.length > 0 ? newHistory[newHistory.length - 1] : null;
-
-  await update(ref(db, `rooms/${roomId}`), {
-    "caro/board": newBoard,
-    "caro/moveHistory": newHistory,
-    "caro/moveCount": newHistory.length,
-    "caro/lastMove": lastEntry ? { row: lastEntry.row, col: lastEntry.col, role: lastEntry.role } : null,
-    "caro/currentTurn": requester,
-    "caro/turnStartedAt": Date.now(),
-    "caro/undoRequest": null,
+    commit({
+      "caro/board": newBoard,
+      "caro/moveHistory": newHistory,
+      "caro/moveCount": newHistory.length,
+      "caro/lastMove": lastEntry ? { row: lastEntry.row, col: lastEntry.col, role: lastEntry.role } : null,
+      "caro/currentTurn": requester,
+      "caro/turnStartedAt": serverNow(),
+      "caro/undoRequest": null,
+    });
   });
 }
 
 // ─── REMATCH / PRESENCE ──────────────────────────────────────────────────────
 
+/** Chơi lại: một transaction — 2 người bấm cùng lúc không mở 2 ván (đảo X/O 2 lần) */
 export async function requestCaroRematch(roomId, playerRole) {
-  await update(ref(db, `rooms/${roomId}`), {
-    [`caro/rematch/${playerRole}`]: true,
+  return roomTx(roomId, (room, commit) => {
+    const caro = room.caro;
+    if (!caro?.roundOver || !room.players?.[playerRole]) return;
+    const rematch = { ...(caro.rematch || {}), [playerRole]: true };
+    const roles = Object.keys(room.players);
+    if (roles.length >= 2 && roles.every(r => rematch[r] === true)) {
+      commit(roundUpdates(room));
+    } else {
+      commit({ [`caro/rematch/${playerRole}`]: true });
+    }
   });
-  const snap = await get(ref(db, `rooms/${roomId}`));
-  const room = snap.val();
-  const rematch = room.caro?.rematch || {};
-  const players = room.players || {};
-  const allReady = Object.keys(players).every(r => rematch[r] === true);
-  if (allReady) await startCaroGame(roomId);
 }
 
 export async function setCaroPlayerOnline(roomId, playerRole, online) {

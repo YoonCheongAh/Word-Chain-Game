@@ -2,16 +2,17 @@ import { useState, useEffect, useRef } from "react";
 import { readInviteRoom, useRoomUrlSync, copyInviteLink } from "../router";
 import {
     createCaroRoom, joinCaroRoom, startCaroGame, makeMove,
-    requestCaroRematch, setCaroPlayerOnline, requestUndo, respondUndo,
-    flatToGrid, cellIdx, BOARD_SIZE, MODE_FREE, MODE_BLOCK,
+    requestCaroRematch, setCaroPlayerOnline, requestUndo, respondUndo, timeoutCaroTurn,
+    flatToGrid, cellIdx, BOARD_SIZE, MODE_FREE, MODE_BLOCK, TURN_SECONDS,
 } from "./CaroService";
 import { listenRoom } from "../roomService";
 import { ref, onValue, onDisconnect, update } from "firebase/database";
-import { db } from "../firebase";
+import { db, serverNow } from "../firebase";
 import { useAuth } from "../auth/AuthContext";
 import UserAvatar from "../components/UserAvatar";
 
-const TURN_SECONDS = 45;
+/* Người đang tới lượt không tự xử lý hết giờ (rớt mạng / tab treo) → đối thủ xử lý thay */
+const TIMEOUT_BACKUP_MS = 3000;
 
 /* ─── STYLES ─────────────────────────────────────────────────────────────── */
 const STYLES = `
@@ -334,7 +335,6 @@ export default function CaroApp() {
     const [showResult, setShowResult] = useState(false);
     const [timeLeft, setTimeLeft] = useState(TURN_SECONDS);
     const timerRef = useRef(null);
-    const timeoutFiredRef = useRef(false);
 
     /* ── Display name is driven by auth: Google users are locked to their
         account name; anonymous users can still type their own. ── */
@@ -393,35 +393,34 @@ export default function CaroApp() {
     const myMoves = (caro?.moveHistory ?? []).filter(m => m.role === myRole);
     const canRequestUndo = !isMeTurn && !undoRequest && !caro?.roundOver && myMoves.length > 0;
 
-    /* ── Timer countdown ── */
+    /* ── Timer: theo turnStartedAt + giờ SERVER (cả 2 máy thấy cùng đồng hồ).
+     *    Hết giờ: người đang tới lượt xử lý ngay, đối thủ dự phòng sau 3s và
+     *    thử lại định kỳ — trước đây chỉ người hết giờ tự xử, họ thoát là game đứng. ── */
+    const turnKey = caro?.turnStartedAt;
+    const turnActive = !!caro && !caro.roundOver && screen === "game" && !!turnKey;
     useEffect(() => {
-        if (!caro || caro.roundOver || screen !== "game") {
-            clearInterval(timerRef.current);
-            setTimeLeft(TURN_SECONDS);
-            return;
-        }
-
-        const start = caro.turnStartedAt ?? Date.now();
-        const calcRemaining = () => Math.max(0, TURN_SECONDS - Math.floor((Date.now() - start) / 1000));
-
-        setTimeLeft(calcRemaining());
-        timeoutFiredRef.current = false;
-
         clearInterval(timerRef.current);
-        timerRef.current = setInterval(() => {
-            const rem = calcRemaining();
-            setTimeLeft(rem);
-            if (rem <= 0) {
-                clearInterval(timerRef.current);
-                if (isMeTurn && !timeoutFiredRef.current) {
-                    timeoutFiredRef.current = true;
-                    handleTimeout();
-                }
+        if (!turnActive) { setTimeLeft(TURN_SECONDS); return; }
+        const role = caro.currentTurn;
+        const mine = role === myRole;
+        let fired = false;
+        let retry = null;
+        const tick = () => {
+            const rem = Math.max(0, TURN_SECONDS - Math.floor((serverNow() - turnKey) / 1000));
+            setTimeLeft(Math.min(TURN_SECONDS, rem));
+            if (rem <= 0 && !fired) {
+                fired = true;
+                const fire = () => timeoutCaroTurn(roomId, role, turnKey);
+                retry = setTimeout(function again() {
+                    fire();
+                    retry = setTimeout(again, 4000);
+                }, mine ? 0 : TIMEOUT_BACKUP_MS);
             }
-        }, 500);
-
-        return () => clearInterval(timerRef.current);
-    }, [caro?.currentTurn, caro?.roundOver, screen]);
+        };
+        tick();
+        timerRef.current = setInterval(tick, 500);
+        return () => { clearInterval(timerRef.current); clearTimeout(retry); };
+    }, [turnKey, turnActive, caro?.currentTurn, myRole, roomId]);
 
     /* ── Win notice + confetti ── */
     useEffect(() => {
@@ -463,20 +462,6 @@ export default function CaroApp() {
         await makeMove(roomId, myRole, row, col);
     }
 
-    /* ── Timeout ── */
-    async function handleTimeout() {
-        if (!caro || caro.roundOver) return;
-        const winRole = opponentRole;
-        if (!winRole) return;
-        await update(ref(db, `rooms/${roomId}`), {
-            "caro/winner": caro.symbols?.[winRole] ?? "X",
-            "caro/winnerRole": winRole,
-            "caro/roundOver": true,
-            "caro/timeoutLoser": myRole,
-            [`players/${winRole}/score`]: (players?.[winRole]?.score ?? 0) + 1,
-        });
-    }
-
     /* ── Undo handlers ── */
     async function handleRequestUndo() {
         if (!canRequestUndo) return;
@@ -484,7 +469,7 @@ export default function CaroApp() {
     }
 
     async function handleRespondUndo(accept) {
-        await respondUndo(roomId, accept);
+        await respondUndo(roomId, myRole, accept);
     }
 
     /* ── Lobby actions ── */
@@ -694,7 +679,7 @@ export default function CaroApp() {
     if (caro?.roundOver && showResult) {
         const syms = caro.symbols || {};
         const sorted = Object.entries(players || {})
-            .map(([role, p]) => ({ role, name: p.name, score: p.score ?? 0, sym: syms[role] }))
+            .map(([role, p]) => ({ role, name: p.name, avatar: p.avatar, score: p.score ?? 0, sym: syms[role] }))
             .sort((a, b) => b.score - a.score);
         const myRematch = caro.rematch?.[myRole];
         const rematchCount = Object.keys(caro.rematch || {}).length;
@@ -757,7 +742,8 @@ export default function CaroApp() {
     const last = caro.lastMove;
 
     const winnerSym = caro.roundOver && caro.winner !== "draw" ? syms[caro.winnerRole] : null;
-    const winLine = winnerSym ? findWinLine(grid, winnerSym, last) : [];
+    // thắng do đối thủ hết giờ → không có đường 5 để tô (tránh tô nhầm một hàng 5 bị chặn)
+    const winLine = winnerSym && !caro?.timeoutLoser ? findWinLine(grid, winnerSym, last) : [];
     const winSet = new Set(winLine.map(p => cellIdx(p.row, p.col)));
     const winOrder = {};
     winLine.forEach((p, i) => { winOrder[cellIdx(p.row, p.col)] = i; });
