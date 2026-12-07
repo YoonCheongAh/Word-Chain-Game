@@ -1,4 +1,5 @@
-import { db } from "../firebase";
+import { db, serverNow } from "../firebase";
+import { roomTx, onlineSlots } from "../roomService";
 import { ref, set, get, update, remove, push, runTransaction, onValue } from "firebase/database";
 import { WORD_PACKAGES } from "./words";
 
@@ -52,6 +53,7 @@ export const PALETTE = [
 export function normalizeAnswer(s) {
   return String(s || "")
     .toLowerCase()
+    .replace(/đ/g, "d") // NFD không tách "đ" → trước đây "xe dap" không khớp "xe đạp"
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/\s+/g, " ")
@@ -162,12 +164,12 @@ function pickWordChoicesFor(game) {
 // Random 3 từ + đặt deadline chọn từ. Transaction để tránh 2 client ghi đè.
 export async function pickWordChoices(roomId) {
   const result = await runTransaction(ref(db, `rooms/${roomId}/game`), (game) => {
-    if (!game) return;
+    if (game === null) return null; // lần gọi đầu có thể là null (chưa có cache) — trả undefined sẽ huỷ transaction
     if (game.phase !== "choosingWord") return;
     const choices = pickWordChoicesFor(game);
     if (!choices.length) return;
     game.wordChoices = choices;
-    game.wordChoiceDeadline = Date.now() + WORD_CHOICE_SECONDS * 1000;
+    game.wordChoiceDeadline = serverNow() + WORD_CHOICE_SECONDS * 1000;
     return game;
   });
   return result?.snapshot?.val();
@@ -180,7 +182,7 @@ function startDrawingState(game, word, category) {
   game.currentWord = word;
   game.currentWordCategory = category;
   game.phase = "drawing";
-  game.roundStartedAt = Date.now();
+  game.roundStartedAt = serverNow();
   game.roundDuration = DIFFICULTY[game.difficulty].duration;
   game.hintsRevealed = [];
   game.correctGuessers = [];
@@ -198,7 +200,8 @@ function startDrawingState(game, word, category) {
 // Drawer chọn từ (hoặc system auto-chọn hộ khi hết giờ).
 export async function chooseWord(roomId, slot, choice) {
   const result = await runTransaction(ref(db, `rooms/${roomId}/game`), (game) => {
-    if (!game || game.phase !== "choosingWord" || game.drawerSlot !== slot) return;
+    if (game === null) return null; // lần gọi đầu có thể là null (chưa có cache) — trả undefined sẽ huỷ transaction
+    if (game.phase !== "choosingWord" || game.drawerSlot !== slot) return;
     const valid = (game.wordChoices || []).find(c => c.word === choice?.word);
     if (!valid) return;
     startDrawingState(game, valid.word, valid.category);
@@ -211,9 +214,11 @@ export async function chooseWord(roomId, slot, choice) {
 // transaction idempotent nên nhiều client cùng gọi vẫn an toàn, lượt không bị treo.
 export async function autoChooseWordIfExpired(roomId) {
   const result = await runTransaction(ref(db, `rooms/${roomId}/game`), (game) => {
-    if (!game || game.phase !== "choosingWord") return;
-    if (!game.wordChoiceDeadline || Date.now() < game.wordChoiceDeadline) return;
-    const choices = game.wordChoices || [];
+    if (game === null) return null; // lần gọi đầu có thể là null (chưa có cache) — trả undefined sẽ huỷ transaction
+    if (game.phase !== "choosingWord") return;
+    if (!game.wordChoiceDeadline || serverNow() < game.wordChoiceDeadline) return;
+    // không có lựa chọn (lần rút trước bị lỗi) → rút ngay tại đây thay vì kẹt mãi
+    const choices = (game.wordChoices || []).length ? game.wordChoices : pickWordChoicesFor(game);
     if (!choices.length) return;
     const pick = choices[Math.floor(Math.random() * choices.length)];
     startDrawingState(game, pick.word, pick.category);
@@ -224,14 +229,8 @@ export async function autoChooseWordIfExpired(roomId) {
 
 /* ── Bắt đầu / Rematch ────────────────────── */
 
-export async function startScribbleGame(roomId, settings = {}) {
-  const snap = await get(ref(db, `rooms/${roomId}`));
-  const room = snap.val();
-  if (!room) return null;
-  const players = room.players || {};
-  const roles = SLOT_ORDER.filter(r => players[r]);
-  if (roles.length < 2) return null;
-
+function newGameUpdates(players, settings) {
+  const roles = SLOT_ORDER.filter(r => players[r] && players[r].online !== false);
   const difficulty = DIFFICULTY[settings.difficulty] ? settings.difficulty : "normal";
   const scores = {};
   roles.forEach(r => { scores[r] = 0; });
@@ -250,7 +249,7 @@ export async function startScribbleGame(roomId, settings = {}) {
     round: 1,
     phase: "choosingWord",
     wordChoices: [],
-    wordChoiceDeadline: Date.now() + WORD_CHOICE_SECONDS * 1000,
+    wordChoiceDeadline: serverNow() + WORD_CHOICE_SECONDS * 1000,
     currentWord: null,
     currentWordCategory: null,
     currentWordMasked: "",
@@ -265,34 +264,54 @@ export async function startScribbleGame(roomId, settings = {}) {
     roundEndAt: 0,
     guessFeedback: null,
   };
+  // rút 3 từ ngay trong cùng lần ghi (trước đây là bước riêng → lỗi giữa chừng = kẹt)
+  game.wordChoices = pickWordChoicesFor(game);
 
-  const reset = {};
-  roles.forEach(r => { reset[`players/${r}/rematch`] = false; });
-
-  await update(ref(db, `rooms/${roomId}`), { status: "playing", game, ...reset });
-  await pickWordChoices(roomId);
-  return roomId;
+  const updates = { status: "playing", game, strokes: null };
+  Object.keys(players).forEach(r => { updates[`players/${r}/rematch`] = false; });
+  return { updates, roles };
 }
 
-// Dùng lại field `rematch` có sẵn trong player. Khi cả phòng sẵn sàng → chơi lại.
-export async function requestScribbleRematch(roomId, slot) {
-  await set(ref(db, `rooms/${roomId}/players/${slot}/rematch`), true);
-  const snap = await get(ref(db, `rooms/${roomId}`));
-  const room = snap.val();
-  if (!room) return false;
-  const players = room.players || {};
-  const allReady = Object.keys(players).every(r => players[r]?.rematch === true);
-  if (!allReady) return false;
-  const g = room.game || {};
-  await startScribbleGame(roomId, {
-    mode: g.mode || MODE_CLASSIC,
-    maxRounds: g.maxRounds || 3,
-    difficulty: g.difficulty || "normal",
-    wordPackages: g.wordPackages || [],
-    randomTopic: !!g.randomTopic,
-    customWords: g.customWords || [],
+export async function startScribbleGame(roomId, settings = {}) {
+  const ok = await roomTx(roomId, (room, commit) => {
+    if (room.status === "playing") return; // bấm 2 lần không chơi lại từ đầu
+    const { updates, roles } = newGameUpdates(room.players || {}, settings);
+    if (roles.length < 2) return;
+    commit(updates);
   });
-  return true;
+  return ok ? roomId : null;
+}
+
+/**
+ * Chơi lại: một transaction; chỉ cần người còn online đồng ý. Trước đây người
+ * đã rời màn kết quả (vẫn giữ ghế) chặn mãi, và 2 người bấm cùng lúc thì ván
+ * mới bị khởi tạo 2 lần.
+ */
+export async function requestScribbleRematch(roomId, slot) {
+  let started = false;
+  await roomTx(roomId, (room, commit) => {
+    started = false;
+    const players = room.players || {};
+    if (room.status !== "finished" || !players[slot]) return;
+    const want = { ...players, [slot]: { ...players[slot], rematch: true } };
+    const online = onlineSlots(want);
+    if (online.length >= 2 && online.every(r => want[r].rematch === true)) {
+      const g = room.game || {};
+      const { updates } = newGameUpdates(want, {
+        mode: g.mode || MODE_CLASSIC,
+        maxRounds: g.maxRounds || 3,
+        difficulty: g.difficulty || "normal",
+        wordPackages: g.wordPackages || [],
+        randomTopic: !!g.randomTopic,
+        customWords: g.customWords || [],
+      });
+      started = true;
+      commit(updates);
+    } else {
+      commit({ [`players/${slot}/rematch`]: true });
+    }
+  });
+  return started;
 }
 
 /* ── Nét vẽ ───────────────────────────────── */
@@ -307,7 +326,7 @@ export async function pushStroke(roomId, stroke) {
     size: stroke.size ?? SIZE_LEVELS[1],
     slot: stroke.slot || "",
     undone: false,
-    ts: Date.now(),
+    ts: serverNow(),
   });
 }
 
@@ -322,7 +341,7 @@ export async function setLiveStroke(roomId, slot, stroke) {
     color: stroke.color,
     size: stroke.size,
     slot,
-    ts: Date.now(),
+    ts: serverNow(),
   });
 }
 
@@ -403,10 +422,11 @@ function allGuessersDone(game) {
 //   locked  = hết tim rồi (không được đoán nữa)
 export async function submitGuess(roomId, slot, text) {
   const result = await runTransaction(ref(db, `rooms/${roomId}/game`), (game) => {
-    if (!game) return;
+    if (game === null) return null; // lần gọi đầu có thể là null (chưa có cache) — trả undefined sẽ huỷ transaction
     const guessNorm = normalizeAnswer(text);
-    const at = Date.now();
-    if (game.phase !== "drawing" || slot === game.drawerSlot) {
+    const at = serverNow();
+    const lateBy = at - (Number(game.roundStartedAt) || at) - (game.roundDuration || 0) * 1000;
+    if (game.phase !== "drawing" || slot === game.drawerSlot || lateBy > 1500) {
       game.guessFeedback = { slot, code: "invalid", at };
       return game;
     }
@@ -436,13 +456,13 @@ export async function submitGuess(roomId, slot, text) {
       // Hết tim của lượt người cuối còn đoán được → kết thúc vòng, đổi từ mới (không điểm).
       if (allGuessersDone(game)) {
         game.phase = "roundEnd";
-        game.roundEndAt = Date.now();
+        game.roundEndAt = serverNow();
       }
       return game;
     }
 
     const total = game.roundDuration || DIFFICULTY[game.difficulty].duration;
-    const elapsed = Number(game.roundStartedAt) ? (Date.now() - Number(game.roundStartedAt)) / 1000 : 0;
+    const elapsed = Number(game.roundStartedAt) ? (serverNow() - Number(game.roundStartedAt)) / 1000 : 0;
     const ratio = Math.max(0, Math.min(1, (total - elapsed) / total));
     const pts = Math.round(MIN_SCORE + (MAX_SCORE - MIN_SCORE) * ratio);
     const orderLen = (game.correctOrder || []).length;
@@ -458,7 +478,7 @@ export async function submitGuess(roomId, slot, text) {
 
     if (allGuessersDone(game)) {
       game.phase = "roundEnd";
-      game.roundEndAt = Date.now();
+      game.roundEndAt = serverNow();
     }
     return game;
   });
@@ -472,7 +492,7 @@ export async function submitGuess(roomId, slot, text) {
 // Bong bóng "..." — client tự ẩn nếu ts đã cũ quá 2–3s (không cần xoá).
 const typingLastWrite = {};
 export async function setTypingIndicator(roomId, slot) {
-  const now = Date.now();
+  const now = serverNow();
   if (typingLastWrite[slot] && now - typingLastWrite[slot] < 400) return;
   typingLastWrite[slot] = now;
   try {
@@ -492,9 +512,11 @@ export async function clearTypingIndicator(roomId, slot) {
 // Mở dần ký tự làm gợi ý theo nhịp difficulty.
 export async function revealHint(roomId) {
   const result = await runTransaction(ref(db, `rooms/${roomId}/game`), (game) => {
-    if (!game || game.phase !== "drawing" || !game.currentWord) return;
-    const positions = [];
-    game.currentWord.split("").forEach((ch, i) => { if (ch !== " ") positions.push(i); });
+    if (game === null) return null; // lần gọi đầu có thể là null (chưa có cache) — trả undefined sẽ huỷ transaction
+    if (game.phase !== "drawing" || !game.currentWord) return;
+    // Chỉ số tính trên CHỮ CÁI (bỏ dấu cách) — đúng cách getMaskLayout đếm.
+    // Trước đây đếm cả dấu cách → từ nhiều chữ hiện sai chữ cái / phí lượt gợi ý.
+    const positions = Array.from({ length: letterCount(game.currentWord) }, (_, i) => i);
     const diff = DIFFICULTY[game.difficulty] || DIFFICULTY.normal;
     const revealed = new Set(game.hintsRevealed || []);
     if (revealed.size >= Math.min(diff.maxReveals, positions.length)) return;
@@ -508,26 +530,60 @@ export async function revealHint(roomId) {
   return result?.snapshot?.val();
 }
 
-/* TIMER AUTHORITY — quy ước ghi rõ để tránh nhiều client cùng ghi đè:
-   client của HOST (player1) chịu trách nhiệm tick nhịp 1 giây và gọi:
-     - autoChooseWordIfExpired  (hết giờ chọn từ)
-     - revealHint               (mở gợi ý theo lịch)
-     - advanceTurn              (hết giờ vẽ / hết thời gian hiện đáp án)
-   Transaction khiến các lệnh này idempotent, nên drawer cũng gọi fallback
-   autoChooseWordIfExpired nếu host mất kết nối — lượt không bao giờ treo. */
+/* NHỊP GAME — mọi client đều chạy (host ngay, người khác dự phòng sau vài
+   giây). Trước đây chỉ client của player1 làm, host rớt mạng là cả phòng đứng.
+   Mọi hàm dưới đây là transaction có "khoá" (roundStartedAt / roundEndAt) nên
+   gọi trùng hay gọi muộn đều chỉ có hiệu lực đúng một lần. */
 
-export async function advanceTurn(roomId) {
+/**
+ * Kết thúc lượt vẽ → sang "roundEnd" (hiện đáp án cho mọi người). Hợp lệ khi:
+ * hết giờ, hoặc người vẽ đã offline, hoặc mọi người đoán CÒN ONLINE đã xong.
+ * Trước đây hết giờ là nhảy thẳng sang lượt mới, không ai thấy đáp án.
+ */
+export async function endDrawing(roomId, roundKey, online = []) {
   const result = await runTransaction(ref(db, `rooms/${roomId}/game`), (game) => {
-    if (!game || game.phase === "finished") return;
+    if (game === null) return null;
+    if (game.phase !== "drawing" || game.roundStartedAt !== roundKey) return;
+    const timeUp = serverNow() - roundKey >= (game.roundDuration || 0) * 1000;
+    const drawerGone = online.length > 0 && !online.includes(game.drawerSlot);
+    const max = DIFFICULTY[game.difficulty]?.hearts ?? 5;
+    const activeGuessers = (game.turnOrder || []).filter(s => s !== game.drawerSlot && online.includes(s));
+    const allDone = activeGuessers.length > 0 && activeGuessers.every(s =>
+      (game.correctGuessers || []).includes(s) ||
+      (Number.isFinite(game.hearts?.[s]) ? game.hearts[s] : max) <= 0);
+    if (!timeUp && !drawerGone && !allDone) return;
+    game.phase = "roundEnd";
+    game.roundEndAt = serverNow();
+    return game;
+  });
+  return result?.committed ?? false;
+}
+
+/**
+ * Sau khi đã hiện đáp án đủ ROUND_END_MS → lượt kế tiếp. Bỏ qua người vẽ đang
+ * offline; rút sẵn 3 từ trong cùng transaction (trước đây là bước riêng — lỗi
+ * giữa chừng thì lượt kẹt ở "chọn từ" mãi).
+ */
+export async function advanceTurn(roomId, roundEndKey, online = []) {
+  const result = await runTransaction(ref(db, `rooms/${roomId}/game`), (game) => {
+    if (game === null) return null;
+    if (game.phase !== "roundEnd" || game.roundEndAt !== roundEndKey) return;
+    if (serverNow() < roundEndKey + ROUND_END_MS) return;
     const order = game.turnOrder || [];
     if (!order.length) return;
-    let ti = ((game.turnIndex ?? 0) + 1) % order.length;
+
+    let ti = game.turnIndex ?? 0;
     let round = game.round || 1;
-    if (ti === 0) round += 1;
-    if (round > (game.maxRounds || 3)) {
+    let found = false;
+    for (let step = 0; step < order.length; step++) {
+      ti = (ti + 1) % order.length;
+      if (ti === 0) round += 1;
+      if (round > (game.maxRounds || 3)) break;
+      if (!online.length || online.includes(order[ti])) { found = true; break; }
+    }
+    if (!found) {
       game.phase = "finished";
-      game.turnIndex = ti;
-      game.round = round - 1;
+      game.round = Math.min(round, game.maxRounds || 3);
       game.roundEndAt = 0;
       return game;
     }
@@ -535,8 +591,6 @@ export async function advanceTurn(roomId) {
     game.round = round;
     game.drawerSlot = order[ti];
     game.phase = "choosingWord";
-    game.wordChoices = [];
-    game.wordChoiceDeadline = Date.now() + WORD_CHOICE_SECONDS * 1000;
     game.currentWord = null;
     game.currentWordCategory = null;
     game.currentWordMasked = "";
@@ -548,19 +602,24 @@ export async function advanceTurn(roomId) {
     game.guessFeedback = null;
     game.roundStartedAt = 0;
     game.roundDuration = DIFFICULTY[game.difficulty].duration;
+    game.wordChoices = pickWordChoicesFor(game);
+    game.wordChoiceDeadline = serverNow() + WORD_CHOICE_SECONDS * 1000;
     return game;
   });
 
-  const g = result?.snapshot?.val();
-  if (!g) return null;
-  // Dọn nét vẽ cũ trước mỗi lượt mới (renders bỏ qua undone=true nên không xoá lẻ)
+  if (!result?.committed) return null;
+  const g = result.snapshot.val();
+  // Dọn nét vẽ cũ trước lượt mới (best effort — client cũng dọn khi thấy lượt mới)
   await remove(ref(db, `rooms/${roomId}/strokes`)).catch(() => { /* best effort */ });
-  if (g.phase === "finished") {
-    await update(ref(db, `rooms/${roomId}`), { status: "finished" });
-  } else if (g.drawerSlot) {
-    await pickWordChoices(roomId);
-  }
+  if (g?.phase === "finished") await markScribbleFinished(roomId);
   return g;
+}
+
+/** game.phase = finished nhưng status phòng vẫn "playing" → sửa lại (ai thấy trước làm) */
+export async function markScribbleFinished(roomId) {
+  return roomTx(roomId, (room, commit) => {
+    if (room.status === "playing" && room.game?.phase === "finished") commit({ status: "finished" });
+  });
 }
 
 /* ── Chat ─────────────────────────────────── */
@@ -568,7 +627,7 @@ export async function advanceTurn(roomId) {
 export async function sendChatMessage(roomId, slot, name, text, type = "chat") {
   const clean = String(text || "").trim();
   if (!clean) return;
-  await push(ref(db, `rooms/${roomId}/chat`), { slot, name, text: clean, type, ts: Date.now() });
+  await push(ref(db, `rooms/${roomId}/chat`), { slot, name, text: clean, type, ts: serverNow() });
 }
 
 /* ── Listeners ────────────────────────────── */

@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { ref, onValue, onDisconnect, update } from "firebase/database";
-import { db } from "../firebase";
+import { db, serverNow } from "../firebase";
 import { createRoom, joinRoom, listenRoom, rejoinRoom, setPlayerOnline } from "../roomService";
 import { readInviteRoom, useRoomUrlSync, copyInviteLink } from "../router";
 import { useAuth } from "../auth/AuthContext";
@@ -27,6 +27,8 @@ import {
   clearTypingIndicator,
   revealHint,
   advanceTurn,
+  endDrawing,
+  markScribbleFinished,
   requestScribbleRematch,
   sendChatMessage,
   listenGame,
@@ -1478,11 +1480,14 @@ export default function ScribbleApp() {
     finishedPlayed: false,
   });
 
+  const playersRef = useRef(null);
+  const offlineSinceRef = useRef({});
   useEffect(() => {
     roomIdRef.current = roomId;
     mySlotRef.current = mySlot;
     gameRef.current = game;
     flashRef.current = flashUntil;
+    playersRef.current = roomData?.players || null;
   });
 
   /* ── helpers ── */
@@ -1592,7 +1597,7 @@ export default function ScribbleApp() {
   useEffect(() => {
     if (!roomId) return;
     saveSession();
-    const bump = () => setNow(Date.now());
+    const bump = () => setNow(serverNow());
     bump();
     const t = setInterval(bump, 800);
     return () => clearInterval(t);
@@ -1605,7 +1610,7 @@ export default function ScribbleApp() {
     const fresh = order.filter(s => !prev[s]);
     if (fresh.length) {
       playSfx("correct");
-      const untilT = Date.now() + 1600;
+      const untilT = serverNow() + 1600;
       setFlashUntil(m => ({ ...m, ...Object.fromEntries(fresh.map(s => [s, untilT])) }));
     }
   }, [game?.correctOrder]);
@@ -1654,7 +1659,7 @@ export default function ScribbleApp() {
   /* Tick đếm ngược 10 giây cuối lượt vẽ */
   useEffect(() => {
     if (!game || game.phase !== "drawing") return;
-    const t = Date.now();
+    const t = serverNow();
     const c = Math.max(0, Math.ceil(((game.roundStartedAt || t) + (game.roundDuration || 0) * 1000 - t) / 1000));
     if (c >= 1 && c <= 10 && c !== sfxRef.current.lastTick) {
       sfxRef.current.lastTick = c;
@@ -1698,17 +1703,30 @@ export default function ScribbleApp() {
     chatLogRef.current?.scrollTo?.({ top: 1e9 });
   }, [chat, chatOpen]);
 
-  /* ── TIMER AUTHORITY: HOST (player1) tick nhịp game.
-       Quy ước: chỉ client của player1 mới gọi revealHint/advanceTurn/
-       autoChooseWordIfExpired để tránh nhiều client ghi đè nhau; các hàm
-       đều chạy transaction nên an toàn kể cả khi rơi vào race. ── */
+  /* ── NHỊP GAME: MỌI client đều tick (host ngay, người khác trễ 2s làm dự
+       phòng). Trước đây chỉ player1 → host rớt mạng / tab ngủ là cả phòng đứng.
+       Các hàm service đều là transaction có khoá theo lượt nên gọi trùng an toàn.
+       - chọn từ quá hạn  → autoChooseWordIfExpired
+       - đang vẽ          → mở gợi ý; hết giờ / người vẽ offline ≥5s / mọi người
+                            đoán còn online đã xong → endDrawing (hiện đáp án)
+       - hiện đáp án xong → advanceTurn (bỏ qua người vẽ offline)
+       - game xong mà status chưa "finished" → markScribbleFinished ── */
   useEffect(() => {
-    if (!roomId || mySlot !== "player1" || roomData?.status !== "playing") return;
+    if (!roomId || !mySlot || roomData?.status !== "playing") return;
     const tick = async () => {
       const g = gameRef.current;
       if (!g) return;
-      const t = Date.now();
       const rid = roomIdRef.current;
+      const isHost = mySlotRef.current === "player1";
+      const t = serverNow() - (isHost ? 0 : 2000); // người khác chỉ làm khi đã trễ hẳn
+      const players = playersRef.current || {};
+      const online = Object.keys(players).filter(r => players[r]?.online !== false);
+      // theo dõi người offline bao lâu (tránh kết thúc lượt chỉ vì rớt mạng 1 giây)
+      const since = offlineSinceRef.current;
+      Object.keys(players).forEach(r => {
+        if (players[r]?.online === false) since[r] = since[r] || serverNow();
+        else delete since[r];
+      });
       try {
         if (g.phase === "choosingWord") {
           if (g.wordChoiceDeadline && t >= g.wordChoiceDeadline) await autoChooseWordIfExpired(rid);
@@ -1718,24 +1736,29 @@ export default function ScribbleApp() {
           const due = Math.floor(elapsed / diff.hintInterval);
           const cap = Math.min(diff.maxReveals, letterCount(g.currentWord));
           if ((g.hintsRevealed || []).length < Math.min(due, cap)) await revealHint(rid);
-          if (elapsed >= (g.roundDuration || diff.duration) * 1000) await advanceTurn(rid);
+          const drawerOfflineLong = since[g.drawerSlot] && serverNow() - since[g.drawerSlot] >= 5000;
+          const timeUp = elapsed >= (g.roundDuration || diff.duration) * 1000;
+          // người đoán đang online (kể cả người vừa rớt tạm <5s) đều đã đoán đúng / hết tim?
+          const guessers = (g.turnOrder || []).filter(r => r !== g.drawerSlot && online.includes(r));
+          const allDone = guessers.length > 0 && guessers.every(r =>
+            (g.correctGuessers || []).includes(r) ||
+            (Number.isFinite(g.hearts?.[r]) ? g.hearts[r] : diff.hearts ?? 5) <= 0);
+          if (drawerOfflineLong) {
+            await endDrawing(rid, g.roundStartedAt, online.filter(r => r !== g.drawerSlot));
+          } else if (timeUp || allDone) {
+            // người vẽ luôn được tính là online ở đây → không kết thúc lượt chỉ vì họ rớt 1 giây
+            await endDrawing(rid, g.roundStartedAt, [...new Set([...online, g.drawerSlot])]);
+          }
         } else if (g.phase === "roundEnd") {
-          if (t >= (g.roundEndAt || 0) + ROUND_END_MS) await advanceTurn(rid);
+          if (t >= (g.roundEndAt || 0) + ROUND_END_MS) await advanceTurn(rid, g.roundEndAt, online);
+        } else if (g.phase === "finished") {
+          await markScribbleFinished(rid);
         }
       } catch { /* transient network */ }
     };
     const id = setInterval(tick, 1000);
     return () => clearInterval(id);
   }, [roomId, mySlot, roomData?.status, game?.phase]);
-
-  /* ── Drawer fallback: hết giờ chọn từ mà host mất kết nối ── */
-  useEffect(() => {
-    if (!roomId || !game || game.phase !== "choosingWord" || mySlot !== game.drawerSlot) return;
-    if (!game.wordChoiceDeadline) return;
-    const wait = Math.max(0, game.wordChoiceDeadline - Date.now()) + 60;
-    const id = setTimeout(() => { autoChooseWordIfExpired(roomIdRef.current); }, wait);
-    return () => clearTimeout(id);
-  }, [game?.phase, game?.wordChoiceDeadline, mySlot, game?.drawerSlot, roomId]);
 
   /* ════════════ HANDLERS ════════════ */
   const fieldName = name.trim() || displayName;
