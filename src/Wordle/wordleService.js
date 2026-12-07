@@ -1,5 +1,6 @@
-import { db } from "../firebase";
-import { ref, set, update, get, runTransaction } from "firebase/database";
+import { db, serverNow } from "../firebase";
+import { ref, runTransaction } from "firebase/database";
+import { roomTx, onlineSlots } from "../roomService";
 
 export const WORD_LIST = [
   "about","above","abuse","actor","acute","admit","adopt","adult","after","again",
@@ -83,7 +84,8 @@ export const WORD_LIST = [
 
 export const WORD_REVEAL_DELAY_MS = 4000;
 
-const DICTIONARY_TIMEOUT_MS = 500;
+// 500ms quá ngắn: mạng hơi chậm là mọi chữ (kể cả "qxzrt") đều được coi là hợp lệ
+const DICTIONARY_TIMEOUT_MS = 3000;
 const answerWords = new Set(WORD_LIST);
 const validGuessCache = new Set();
 const invalidGuessCache = new Set();
@@ -108,11 +110,12 @@ export function isGuessValid(guess) {
         invalidGuessCache.add(word);
         return false;
       }
-      validGuessCache.add(word);
+      if (res.ok) validGuessCache.add(word);
+      // 429 / 5xx: cho qua lần này để không chặn người chơi, nhưng KHÔNG lưu cache
       return true;
     })
     .catch(() => {
-      validGuessCache.add(word);
+      // mất mạng / quá thời gian: cho qua (không chặn ván đang chạy), không lưu cache
       return true;
     })
     .finally(() => {
@@ -154,42 +157,75 @@ export const MAX_GUESSES        = 5;
 
 // ── CHANGED: supports up to 6 players ─────────────────────
 
-export async function startWordleGame(roomId) {
-  const words = pickWords(5);
-  const snap    = await get(ref(db, `rooms/${roomId}/players`));
-  const players = snap.val();
-
+function newGameUpdates(players) {
   const playerData = {};
-  Object.keys(players).forEach(role => {
-    playerData[role] = {
-      guesses: [],
-      score: 0,
-      wordDone: false,
-      done: false,
-      wordsCompleted: 0,
-    };
-  });
-
-  await update(ref(db, `rooms/${roomId}`), {
+  for (const role of onlineSlots(players)) {
+    playerData[role] = { guesses: [], score: 0, wordDone: false, done: false, wordsCompleted: 0 };
+  }
+  return {
     status: "playing",
-    "wordle/words": words,
+    "wordle/words": pickWords(5),
     "wordle/currentWordIdx": 0,
-    "wordle/wordStartedAt": Date.now(),
+    "wordle/wordStartedAt": serverNow(),
+    "wordle/timedOutAt": null,
     "wordle/playerData": playerData,
     "wordle/roundOver": false,
     "wordle/rematch": null,
+  };
+}
+
+export async function startWordleGame(roomId) {
+  return roomTx(roomId, (room, commit) => {
+    if (room.status === "playing") return; // bấm 2 lần không đổi bộ từ giữa chừng
+    if (onlineSlots(room.players).length < 1) return;
+    commit(newGameUpdates(room.players));
   });
+}
+
+/** Người còn trong ván: có playerData và đang online (offline không được chặn ván) */
+function activeRoles(room) {
+  const pdata = room.wordle?.playerData || {};
+  return Object.keys(pdata).filter(r => room.players?.[r]?.online !== false);
+}
+
+function allActiveDone(room) {
+  const pdata = room.wordle?.playerData || {};
+  const act = activeRoles(room);
+  return act.length > 0 && act.every(r => pdata[r]?.wordDone);
+}
+
+/** Sang từ tiếp theo (hoặc kết thúc ván) — sửa trực tiếp trên room trong transaction */
+function goNextWord(room) {
+  const wordle = room.wordle;
+  const playerData = wordle.playerData || {};
+  const nextIdx = (wordle.currentWordIdx ?? 0) + 1;
+  wordle.timedOutAt = null;
+  if (nextIdx < (wordle.words || []).length) {
+    wordle.currentWordIdx = nextIdx;
+    wordle.wordStartedAt = serverNow();
+    Object.values(playerData).forEach(p => { if (p) { p.guesses = []; p.wordDone = false; } });
+  } else {
+    wordle.roundOver = true;
+    room.status = "finished";
+    Object.values(playerData).forEach(p => { if (p) p.done = true; });
+  }
 }
 
 export async function submitGuess(roomId, playerRole, guess, expectedWordStartedAt = null) {
   const roomRef = ref(db, `rooms/${roomId}`);
   const normalizedGuess = guess.toLowerCase();
+  let accepted = false;
   const result = await runTransaction(roomRef, room => {
+    accepted = false;
+    // chưa có cache → trả null để SDK lấy bản server rồi gọi lại (undefined = huỷ luôn)
+    if (room === null) return null;
     const wordle = room?.wordle;
     const playerData = wordle?.playerData;
     const pd = playerData?.[playerRole];
     if (!wordle || !playerData || !pd || pd.wordDone || pd.done || wordle.roundOver) return;
     if (expectedWordStartedAt !== null && wordle.wordStartedAt !== expectedWordStartedAt) return;
+    // hết giờ rồi thì không nhận đoán nữa (trước đây vẫn nhận tới khi host xử lý hết giờ)
+    if (wordle.timedOutAt || serverNow() - wordle.wordStartedAt > WORD_TIME_MS + 1000) return;
 
     const wordIdx = wordle.currentWordIdx ?? 0;
     const answer = wordle.words?.[wordIdx];
@@ -202,8 +238,8 @@ export async function submitGuess(roomId, playerRole, guess, expectedWordStarted
 
     let wordScore = 0;
     if (isSolved) {
-      const elapsed = Date.now() - wordle.wordStartedAt;
-      wordScore = Math.max(0, Math.round(MAX_SCORE_PER_WORD * (1 - elapsed / WORD_TIME_MS)));
+      const elapsed = Math.min(WORD_TIME_MS, Math.max(0, serverNow() - wordle.wordStartedAt));
+      wordScore = Math.round(MAX_SCORE_PER_WORD * (1 - elapsed / WORD_TIME_MS));
     }
 
     playerData[playerRole] = {
@@ -214,101 +250,69 @@ export async function submitGuess(roomId, playerRole, guess, expectedWordStarted
       wordsCompleted: wordDone ? (pd.wordsCompleted || 0) + 1 : (pd.wordsCompleted || 0),
     };
 
-    const allWordDone = Object.values(playerData).every(player => player?.wordDone);
-    if (allWordDone) {
-      const nextIdx = wordIdx + 1;
-      if (nextIdx < wordle.words.length) {
-        wordle.currentWordIdx = nextIdx;
-        wordle.wordStartedAt = Date.now();
-        Object.values(playerData).forEach(player => {
-          if (player) {
-            player.guesses = [];
-            player.wordDone = false;
-          }
-        });
-      } else {
-        wordle.roundOver = true;
-        Object.values(playerData).forEach(player => {
-          if (player) player.done = true;
-        });
-      }
-    }
+    if (allActiveDone(room)) goNextWord(room);
 
+    accepted = true;
     return room;
   });
 
-  return result !== undefined;
+  return result.committed && accepted;
 }
 
-export async function handleWordTimeout(roomId) {
-  const roomRef = ref(db, `rooms/${roomId}`);
-  const startedAt = (await get(roomRef)).val()?.wordle?.wordStartedAt;
-  if (!startedAt) return;
-
-  const marked = await runTransaction(roomRef, room => {
-    const wordle = room?.wordle;
-    if (!wordle || wordle.roundOver || wordle.wordStartedAt !== startedAt) return;
-    const elapsed = Date.now() - startedAt;
-    if (elapsed < WORD_TIME_MS - 2000) return;
-
-    const playerData = wordle.playerData || {};
-    let changed = false;
-    Object.values(playerData).forEach(pd => {
+/**
+ * Hết giờ của từ hiện tại: đánh dấu mọi người xong + ghi timedOutAt. MỌI client
+ * đều có thể gọi (trước đây chỉ player1 → host thoát là game đứng mãi);
+ * expectedWordStartedAt + transaction đảm bảo chỉ xử lý một lần.
+ * Việc sang từ mới (sau WORD_REVEAL_DELAY_MS để mọi người xem đáp án) do
+ * advanceAfterReveal() đảm nhận — cũng gọi được từ bất kỳ client nào.
+ */
+export async function handleWordTimeout(roomId, expectedWordStartedAt) {
+  return roomTx(roomId, (room, commit) => {
+    const wordle = room.wordle;
+    if (!wordle || wordle.roundOver || wordle.timedOutAt) return;
+    if (wordle.wordStartedAt !== expectedWordStartedAt) return;
+    if (serverNow() - wordle.wordStartedAt < WORD_TIME_MS - 2000) return; // chưa hết giờ thật
+    const u = { "wordle/timedOutAt": serverNow() };
+    for (const [role, pd] of Object.entries(wordle.playerData || {})) {
       if (pd && !pd.wordDone) {
-        pd.wordDone = true;
-        pd.wordsCompleted = (pd.wordsCompleted || 0) + 1;
-        changed = true;
+        u[`wordle/playerData/${role}/wordDone`] = true;
+        u[`wordle/playerData/${role}/wordsCompleted`] = (pd.wordsCompleted || 0) + 1;
       }
-    });
-    return changed ? room : undefined;
-  });
-  if (!marked) return;
-
-  await new Promise(resolve => setTimeout(resolve, WORD_REVEAL_DELAY_MS));
-  await advanceWord(roomId, undefined, undefined, startedAt);
-}
-
-async function advanceWord(roomId, wordIdx, words, expectedWordStartedAt) {
-  const result = await runTransaction(ref(db, `rooms/${roomId}`), room => {
-    const wordle = room?.wordle;
-    if (!wordle || wordle.roundOver) return;
-    if (wordIdx !== undefined && wordle.currentWordIdx !== wordIdx) return;
-    if (expectedWordStartedAt !== null && wordle.wordStartedAt !== expectedWordStartedAt) return;
-
-    const playerData = wordle.playerData || {};
-    if (!Object.values(playerData).every(player => player?.wordDone)) return;
-
-    const nextIdx = (wordle.currentWordIdx ?? 0) + 1;
-    const gameWords = words || wordle.words || [];
-    if (nextIdx < gameWords.length) {
-      wordle.currentWordIdx = nextIdx;
-      wordle.wordStartedAt = Date.now();
-      Object.values(playerData).forEach(player => {
-        if (player) {
-          player.guesses = [];
-          player.wordDone = false;
-        }
-      });
-    } else {
-      wordle.roundOver = true;
-      Object.values(playerData).forEach(player => {
-        if (player) player.done = true;
-      });
     }
-    return room;
+    commit(u);
   });
-
-  return result !== undefined;
 }
 
+/** Sang từ mới sau khi đã cho xem đáp án đủ lâu (hoặc khi mọi người online đã xong) */
+export async function advanceAfterReveal(roomId, expectedWordStartedAt) {
+  return runTransaction(ref(db, `rooms/${roomId}`), room => {
+    if (room === null) return null;
+    const wordle = room.wordle;
+    if (!wordle || wordle.roundOver || wordle.wordStartedAt !== expectedWordStartedAt) return;
+    if (wordle.timedOutAt) {
+      // hết giờ → luôn chờ đủ thời gian cho mọi người xem đáp án
+      if (serverNow() - wordle.timedOutAt < WORD_REVEAL_DELAY_MS) return;
+    } else if (!allActiveDone(room)) {
+      // không hết giờ: chỉ sang từ khi mọi người còn online đã xong (vd. người chưa xong vừa thoát)
+      return;
+    }
+    goNextWord(room);
+    return room;
+  }).catch(() => null);
+}
+
+/** Chơi lại: một transaction; chỉ cần những người còn online đồng ý */
 export async function requestWordleRematch(roomId, playerRole) {
-  await set(ref(db, `rooms/${roomId}/wordle/rematch/${playerRole}`), true);
-  const snap   = await get(ref(db, `rooms/${roomId}`));
-  const room   = snap.val();
-  const rematch  = room.wordle?.rematch || {};
-  const players  = room.players || {};
-  const allReady = Object.keys(players).every(r => rematch[r] === true);
-  if (allReady) await startWordleGame(roomId);
+  return roomTx(roomId, (room, commit) => {
+    if (!room.wordle?.roundOver || !room.players?.[playerRole]) return;
+    const rematch = { ...(room.wordle.rematch || {}), [playerRole]: true };
+    const online = onlineSlots(room.players);
+    if (online.length >= 1 && online.every(r => rematch[r] === true)) {
+      commit(newGameUpdates(room.players));
+    } else {
+      commit({ [`wordle/rematch/${playerRole}`]: true });
+    }
+  });
 }
 
 export { pickWords };

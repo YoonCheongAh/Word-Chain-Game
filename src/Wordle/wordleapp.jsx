@@ -2,9 +2,9 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import { animate, stagger } from "animejs";
 import { createRoom, joinRoom, listenRoom, setPlayerOnline } from "../roomService";
 import { readInviteRoom, useRoomUrlSync, copyInviteLink } from "../router";
-import { startWordleGame, submitGuess, checkGuess, isGuessValid, requestWordleRematch, handleWordTimeout, WORD_TIME_MS, MAX_SCORE_PER_WORD, MAX_GUESSES } from "./wordleService";
+import { startWordleGame, submitGuess, checkGuess, isGuessValid, requestWordleRematch, handleWordTimeout, advanceAfterReveal, WORD_TIME_MS, WORD_REVEAL_DELAY_MS, MAX_SCORE_PER_WORD, MAX_GUESSES } from "./wordleService";
 import { ref, onValue, onDisconnect, update } from "firebase/database";
-import { db } from "../firebase";
+import { db, serverNow } from "../firebase";
 import { useAuth } from "../auth/AuthContext";
 import UserAvatar from "../components/UserAvatar";
 import { playSfx, toggleMute, isMuted } from "./WordleSound";
@@ -453,6 +453,7 @@ export default function WordleApp() {
   const timerBarRef = useRef(null);
   const gameoverRef = useRef(null);
   const timerRef = useRef(null);
+  const timeoutRetryRef = useRef(null);
   const timeoutFiredRef = useRef(false);
   const lastWordStartedAtRef = useRef(null);
   const lastGuessAnimationRef = useRef({ wordIdx: null, count: 0 });
@@ -652,7 +653,7 @@ export default function WordleApp() {
     let lastTick = -1;
 
     timerRef.current = setInterval(() => {
-      const elapsed = Date.now() - wordle.wordStartedAt;
+      const elapsed = serverNow() - wordle.wordStartedAt; // giờ server: mọi máy cùng một đồng hồ
       const left = Math.max(0, Math.round((WORD_TIME_MS - elapsed) / 1000));
       setTimeLeft(left);
 
@@ -682,12 +683,39 @@ export default function WordleApp() {
           });
         }
         setNotice({ text: `⏰ Hết giờ! Đáp án: "${currentAnswer.toUpperCase()}"`, type: "timeout" });
-        if (myRole === "player1") handleWordTimeout(roomId);
+        // Mọi client đều xử lý hết giờ (host ngay, người khác dự phòng sau 2s) —
+        // trước đây chỉ player1, host thoát là cả phòng kẹt. Transaction chống trùng.
+        const key = wordle.wordStartedAt;
+        const fire = () => handleWordTimeout(roomId, key);
+        timeoutRetryRef.current = setTimeout(function again() {
+          fire();
+          timeoutRetryRef.current = setTimeout(again, 4000);
+        }, myRole === "player1" ? 0 : 2000);
       }
     }, 250);
 
-    return () => clearInterval(timerRef.current);
+    return () => { clearInterval(timerRef.current); clearTimeout(timeoutRetryRef.current); };
   }, [wordle?.wordStartedAt, wordle?.roundOver, screen, currentAnswer, myRole, roomId]);
+
+  /* ── Sang từ mới sau khi hết giờ (đã cho xem đáp án) hoặc khi người còn lại
+   *    đã xong hết (ai đó vừa thoát). Mọi client cùng hẹn giờ + thử lại; trước
+   *    đây chỉ người xử lý hết giờ làm, họ rời trang trong 4s chờ là kẹt. ── */
+  const revealKey = wordle?.wordStartedAt;
+  const timedOutAt = wordle?.timedOutAt;
+  const onlineNotDone = Object.entries(wordle?.playerData || {})
+    .filter(([r, pd]) => players?.[r]?.online !== false && !pd?.wordDone).length;
+  const shouldAdvance = screen === "game" && !!wordle && !wordle.roundOver && !!revealKey
+    && (!!timedOutAt || onlineNotDone === 0);
+  useEffect(() => {
+    if (!shouldAdvance) return;
+    const wait = timedOutAt ? Math.max(0, timedOutAt + WORD_REVEAL_DELAY_MS - serverNow()) : 1500;
+    const backup = myRole === "player1" ? 0 : 2000;
+    let t = setTimeout(function again() {
+      advanceAfterReveal(roomId, revealKey);
+      t = setTimeout(again, 4000);
+    }, wait + backup);
+    return () => clearTimeout(t);
+  }, [shouldAdvance, revealKey, timedOutAt, myRole, roomId]);
 
   /* ── Notice auto-clear ── */
   useEffect(() => {
@@ -1136,7 +1164,8 @@ export default function WordleApp() {
   const timerColor = timerPct > 50 ? "#3fb950" : timerPct > 20 ? "#d29922" : "#f85149";
 
   const waitingForOthers = myWordDone && !wordle.roundOver &&
-    PLAYER_SLOTS.some(r => r !== myRole && players?.[r] && !wordle.playerData?.[r]?.wordDone);
+    PLAYER_SLOTS.some(r => r !== myRole && players?.[r] && players[r].online !== false
+      && wordle.playerData?.[r] && !wordle.playerData[r].wordDone);
 
   return (
     <div className="app" ref={appRef}>
